@@ -1,0 +1,19 @@
+{
+  "name": "opencode-mybuddies",
+  "version": "0.8.0",
+  "description": "MyBuddies token-ring discussion bus for OpenCode sessions",
+  "type": "module",
+  "license": "MIT",
+  "exports": "./src/index.js",
+  "files": ["src", "install.js", "inspect.js"],
+  "keywords": ["opencode", "plugin", "discussion", "multi-agent", "collaboration"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MyTyrannosaurusBuddy/opencode-mybuddies.git"
+  },
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check src/index.js && node --check src/runtime.js && node --check src/store.js && node --check install.js && node --check inspect.js"
+  },
+  "engines": { "node": ">=22.13.0" }
+}

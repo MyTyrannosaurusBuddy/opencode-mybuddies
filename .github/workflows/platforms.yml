@@ -1,0 +1,47 @@
+name: Platform compatibility
+
+on:
+  workflow_dispatch:
+  # Automatic CI is paused while the plugin changes frequently.
+  # Restore push/pull_request triggers once the feature set stabilizes.
+  # push:
+  # pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    name: Node ${{ matrix.node }} · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, windows-11-arm, macos-15, macos-15-intel]
+        node: ['22.13.0', '24']
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm run check
+      - run: npm test
+
+  opencode:
+    name: OpenCode ${{ matrix.opencode }} · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, windows-11-arm, macos-15, macos-15-intel]
+        opencode: ['2.4.3', '2.1.4', '1.19.6']
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: python test/native_matrix.py '${{ matrix.opencode }}'

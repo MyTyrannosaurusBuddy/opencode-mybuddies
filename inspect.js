@@ -1,0 +1,173 @@
+import { chmodSync, existsSync, linkSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { parseArgs } from "node:util";
+import { databasePath, openBus, projectDirectory, schemaVersion, stateRoot } from "./src/store.js";
+
+function examine(database) {
+  const schema = database.prepare("PRAGMA user_version").get().user_version;
+  const integrity = database.prepare("PRAGMA quick_check").all().map((row) => row.quick_check);
+  const foreignKeyViolations = database.prepare("PRAGMA foreign_key_check").all().length;
+  const supported = schema > 0 && schema <= schemaVersion;
+  const ok = supported && integrity.length === 1 && integrity[0] === "ok" && foreignKeyViolations === 0;
+  return { ok, schema, supported, integrity, foreignKeyViolations };
+}
+
+function openReadOnly(path) {
+  const database = new DatabaseSync(path, { readOnly: true });
+  database.exec("PRAGMA busy_timeout=2500");
+  return database;
+}
+
+function doctor(path) {
+  const database = openReadOnly(path);
+  try {
+    const report = examine(database);
+    const phases = report.ok
+      ? database.prepare("SELECT phase, COUNT(*) AS count FROM room GROUP BY phase ORDER BY phase").all()
+      : [];
+    const rooms = report.ok ? database.prepare("SELECT COUNT(*) AS count FROM room").get().count : null;
+    const events = report.ok ? database.prepare("SELECT COUNT(*) AS count FROM event").get().count : null;
+    return { ...report, database: resolve(path), bytes: statSync(path).size, rooms, events, phases };
+  } finally {
+    database.close();
+  }
+}
+
+function orphans() {
+  const root = stateRoot();
+  if (!existsSync(root)) return [];
+  const results = [];
+  for (const dir of readdirSync(root)) {
+    const file = join(root, dir, "bus.sqlite");
+    if (!existsSync(file) || !statSync(file).isFile()) continue;
+    let project = null;
+    let rooms = null;
+    const database = openReadOnly(file);
+    try {
+      try {
+        project = database.prepare("SELECT value FROM meta WHERE key='project'").get()?.value ?? null;
+      } catch {
+        // Databases created before schema 8 carry no project path.
+      }
+      try {
+        rooms = database.prepare("SELECT COUNT(*) AS count FROM room").get().count;
+      } catch {
+        // Unexpected schema; report what we can.
+      }
+    } finally {
+      database.close();
+    }
+    results.push({ directory: dir, project, exists: project !== null ? existsSync(project) : null, rooms, bytes: statSync(file).size });
+  }
+  return results;
+}
+
+function backup(path, destination) {
+  const target = resolve(destination);
+  if (existsSync(target)) throw new Error("The backup destination already exists.");
+  const temporary = mkdtempSync(join(dirname(target), ".mybuddies-backup-"));
+  try {
+    const snapshot = join(temporary, "snapshot.sqlite");
+    const source = openReadOnly(path);
+    try {
+      source.exec("PRAGMA synchronous=FULL");
+      source.prepare("VACUUM INTO ?").run(snapshot);
+    } finally {
+      source.close();
+    }
+    const copy = openReadOnly(snapshot);
+    let report;
+    try {
+      report = examine(copy);
+    } finally {
+      copy.close();
+    }
+    if (!report.ok) throw new Error("The database snapshot did not pass verification.");
+    chmodSync(snapshot, 0o600);
+    // Linking from the same directory publishes a complete snapshot and never overwrites a racing destination.
+    linkSync(snapshot, target);
+    return { ok: true, file: target, schema: report.schema };
+  } finally {
+    rmSync(temporary, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const { values, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      project: { type: "string", default: "." }, after: { type: "string", default: "0" },
+      turn: { type: "string" }, help: { type: "boolean" }, "older-than": { type: "string" },
+    },
+  });
+  const [command, target] = positionals;
+  if (values.help || !command) {
+    console.log("Usage: node inspect.js [--project PATH] list | doctor | backup PATH | orphans | status ROOM | log ROOM [--after SEQ] | pause ROOM | resume ROOM | skip ROOM --turn TURN | close ROOM | prune [ROOM] [--older-than DAYS]");
+    return;
+  }
+  const after = Number(values.after);
+  const turn = Number(values.turn);
+  const validTurn = /^\d+$/.test(values.turn ?? "") && Number.isSafeInteger(turn) && turn > 0;
+  const validDays = values["older-than"] === undefined || (/^\d+$/.test(values["older-than"]) && Number.isSafeInteger(Number(values["older-than"])));
+  const bare = ["list", "doctor", "orphans"];
+  if (!["list", "doctor", "backup", "orphans", "status", "log", "pause", "resume", "skip", "close", "prune"].includes(command)
+      || (bare.includes(command) ? positionals.length !== 1
+        : command === "prune" ? ![1, 2].includes(positionals.length) : positionals.length !== 2)
+      || (command === "skip" ? !validTurn : values.turn !== undefined)
+      || !validDays
+      || !/^\d+$/.test(values.after) || !Number.isSafeInteger(after)) {
+    throw new Error("Invalid command or arguments. Run with --help.");
+  }
+  if (command === "orphans") {
+    console.log(JSON.stringify(orphans(), null, 2));
+    return;
+  }
+  const directory = projectDirectory(undefined, values.project);
+  const worktreeArgs = ["-C", directory, "worktree", "list", "--porcelain"];
+  const gitOptions = { encoding: "utf8" };
+  const git = spawnSync("git", [...worktreeArgs, "-z"], gitOptions);
+  let first = git.status === 0 ? git.stdout.split("\0", 1)[0] : "";
+  if (git.status === 129) {
+    const legacy = spawnSync("git", worktreeArgs, gitOptions);
+    if (legacy.status === 0) first = legacy.stdout.split(/\r?\n/u, 1)[0];
+  }
+  const canonical = first.startsWith("worktree ") ? first.slice("worktree ".length) : undefined;
+  const directoryForMeta = projectDirectory(canonical, directory);
+  const database = databasePath(directoryForMeta);
+  if (!existsSync(database)) {
+    if (command !== "list") throw new Error("This project does not have a MyBuddies database yet.");
+    console.log("[]");
+    return;
+  }
+  if (command === "doctor" || command === "backup") {
+    const report = command === "doctor" ? doctor(database) : backup(database, target);
+    console.log(JSON.stringify(report, null, 2));
+    if (!report.ok) process.exitCode = 1;
+    return;
+  }
+  const bus = await openBus(database, { readOnly: ["list", "status", "log"].includes(command), project: directoryForMeta });
+  try {
+    if (command === "list") console.log(JSON.stringify(bus.list(), null, 2));
+    else if (command === "status") console.log(JSON.stringify(bus.inspect(target, undefined, { internal: true }), null, 2));
+    else if (command === "log") console.log(JSON.stringify(bus.history(target, after, 100), null, 2));
+    else if (command === "prune") {
+      const before = values["older-than"] === undefined ? undefined : Date.now() - Number(values["older-than"]) * 86400_000;
+      console.log(JSON.stringify(target === undefined ? bus.pruneClosed(before) : bus.prune(target), null, 2));
+    } else {
+      bus.room(target);
+      const owner = bus.members(target)[0];
+      const result = command === "close" ? bus.archive(owner.session_id, target)
+        : bus.control(owner.session_id, { room: target, action: command, turn: command === "skip" ? turn : undefined });
+      console.log(JSON.stringify(result, null, 2));
+    }
+  } finally {
+    bus.close();
+  }
+}
+
+main().catch((error) => {
+  console.error(error.message);
+  process.exitCode = 1;
+});
