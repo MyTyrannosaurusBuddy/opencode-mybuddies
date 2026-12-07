@@ -1,0 +1,58 @@
+name: Platform compatibility
+
+on:
+  workflow_dispatch:
+  # The stop/resume and delivery state machine has stabilized: run the suite
+  # on every push so regressions surface without a manual trigger.
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    name: Node ${{ matrix.node }} · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, windows-11-arm, macos-15, macos-15-intel]
+        node: ['22.13.0', '24']
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm run check
+      - run: npm test
+
+  opencode:
+    name: OpenCode ${{ matrix.opencode }} · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, windows-11-arm, macos-15, macos-15-intel]
+        opencode: ['2.4.3', '2.1.4', '1.19.6']
+        exclude:
+          # OpenCode 1.19.6's `serve` never answers HTTP on the Windows CI
+          # runners (the listening banner prints, connections time out) even
+          # after a restart. The same binary serves fine on local Windows,
+          # and V2 on the same runners passes: a runner/v1-runtime
+          # incompatibility, not a plugin defect. V1 coverage stays on
+          # ubuntu-24.04 and macos-15.
+          - os: windows-2025
+            opencode: '1.19.6'
+          - os: windows-11-arm
+            opencode: '1.19.6'
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: python test/native_matrix.py '${{ matrix.opencode }}'

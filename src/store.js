@@ -1,0 +1,1748 @@
+import { mkdirSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, parse, resolve } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+
+export const limits = { members: 8, topic: 4000, speech: 6000, page: 3 };
+// Internal safety valve only: turns end by consensus (all_ignored), never by
+// users or models choosing a budget. This just stops an endless loop burning
+// tokens if nobody ever converges.
+export const maxRoundsFuse = 1000;
+export const schemaVersion = 20;
+const inspectedKinds = "'topic','speech'";
+const wakeLeaseMs = 8_000;
+const speakerGraceMs = 1_200;
+// A short re-check interval for state probes and busy retry holds.
+const recheckMs = 1_000;
+// A resume only graces a busy holder for a few seconds; older resumes never
+// excuse skipping an unrelated busy task.
+const resumedGraceMs = 10_000;
+// A woken long thinker is held past its deadline for at most this long before
+// the round moves on.
+const longThoughtCapMs = 30 * 60_000;
+// A busy holder gets this long to pick the token up (via mybuddies_read) from
+// within its running work before the turn is skipped as busy.
+export const busySteerWindowMs = 30_000;
+// A failed steer delivery is retried inside its window under a short backoff.
+export const steerRetryMs = 5_000;
+const wakeDeltaBytes = 4_096;
+const wakeDeltaEntries = 16;
+const parkedRecheckMs = 5_000;
+const startLeaseMs = 15_000;
+const startAttemptLimit = 5;
+const blockedOutcomes = new Set(["busy", "ignore_me", "already_ignored", "pass", "timeout", "unavailable", "operator_skip"]);
+
+function activePhase(phase) {
+  return phase === "discussion";
+}
+
+export class BusError extends Error {}
+
+export function requireBus(test, message) {
+  if (!test) throw new BusError(message);
+}
+
+export function projectDirectory(canonical, directory) {
+  const candidate = canonical && canonical !== parse(canonical).root ? canonical : directory;
+  const absolute = resolve(candidate);
+  try {
+    return realpathSync.native(absolute);
+  } catch {
+    return absolute;
+  }
+}
+
+export function stateRoot() {
+  const { XDG_STATE_HOME, LOCALAPPDATA, MYBUDDIES_STATE_DIR } = process.env;
+  const state = process.platform === "win32"
+    ? LOCALAPPDATA || join(homedir(), "AppData", "Local")
+    : XDG_STATE_HOME || join(homedir(), ".local", "state");
+  return MYBUDDIES_STATE_DIR || join(state, "opencode", "mybuddies");
+}
+
+export function databasePath(project) {
+  const identity = process.platform === "win32" ? project.toLowerCase() : project;
+  const hash = createHash("sha256").update(identity).digest("hex");
+  return join(stateRoot(), hash, "bus.sqlite");
+}
+
+export async function openBus(path, { clock = Date.now, readOnly = false, project, migrate = true } = {}) {
+  if (!readOnly) mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const sqlite = globalThis.Bun ? await import("bun:sqlite") : await import("node:sqlite");
+  const isBun = Boolean(globalThis.Bun);
+  const database = isBun
+    ? new sqlite.Database(path, { readonly: readOnly })
+    : new sqlite.DatabaseSync(path, { readOnly });
+  try {
+    return new Bus(database, clock, readOnly, project, migrate);
+  } catch (error) {
+    database.close();
+    throw error;
+  }
+}
+
+class Bus {
+  constructor(database, clock, readOnly, project, migrate = true) {
+    this.db = database;
+    this.now = clock;
+    this.statements = new Map();
+    this.db.exec("PRAGMA busy_timeout=2500; PRAGMA foreign_keys=ON");
+    if (readOnly) {
+      const schema = this.get("PRAGMA user_version").user_version;
+      requireBus(schema > 0 && schema <= schemaVersion, "This version cannot inspect the database schema.");
+      return;
+    }
+    this.db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL");
+    if (migrate) {
+      this.write(() => {
+        this.migrate();
+      });
+      if (project !== undefined) {
+        this.run("INSERT INTO meta (key, value) VALUES ('project', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", project);
+      }
+    } else {
+      const schema = this.get("PRAGMA user_version").user_version;
+      requireBus(schema === schemaVersion,
+        `The database uses schema v${schema}, this build expects v${schemaVersion}. ` +
+        "Run \"node inspect.js migrate\" to upgrade it explicitly before issuing management commands.");
+    }
+  }
+
+  migrate() {
+      const schema = this.get("PRAGMA user_version").user_version;
+      requireBus(schema <= schemaVersion, "This bus was created by a newer MyBuddies version.");
+      if (schema === 0) this.db.exec(`
+        CREATE TABLE room (
+          id TEXT PRIMARY KEY, phase TEXT NOT NULL, turn INTEGER NOT NULL,
+          position INTEGER NOT NULL, turns_left INTEGER NOT NULL, max_rounds INTEGER NOT NULL,
+          turn_ms INTEGER NOT NULL, deadline INTEGER NOT NULL, wake_at INTEGER NOT NULL,
+          wake_claimed INTEGER NOT NULL DEFAULT 0, read_through INTEGER,
+          high_water INTEGER NOT NULL DEFAULT 0,
+          cycle_start INTEGER NOT NULL DEFAULT 0, reason TEXT,
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE member (
+          room_id TEXT NOT NULL REFERENCES room(id),
+          session_id TEXT NOT NULL, position INTEGER NOT NULL, name TEXT NOT NULL, agent TEXT,
+          auto INTEGER NOT NULL, busy_until INTEGER NOT NULL DEFAULT 0,
+          cursor INTEGER NOT NULL DEFAULT 0, live INTEGER NOT NULL DEFAULT 1,
+          PRIMARY KEY (room_id, position), UNIQUE (room_id, session_id), UNIQUE (room_id, name)
+        );
+        CREATE UNIQUE INDEX member_active_session ON member(session_id) WHERE live = 1;
+        CREATE INDEX room_phase ON room(phase);
+        CREATE TABLE event (
+          room_id TEXT NOT NULL REFERENCES room(id), seq INTEGER NOT NULL,
+          turn INTEGER NOT NULL, kind TEXT NOT NULL, author TEXT, text TEXT, time INTEGER NOT NULL,
+          PRIMARY KEY (room_id, seq)
+        );
+        CREATE INDEX event_discussion ON event(room_id, seq) WHERE kind IN ('topic','speech');
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE invitation (
+          id TEXT PRIMARY KEY,
+          from_session TEXT NOT NULL,
+          from_name TEXT NOT NULL,
+          to_session TEXT NOT NULL,
+          topic TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          state TEXT NOT NULL DEFAULT 'pending'
+        );
+        CREATE INDEX invitation_pending ON invitation(state, to_session);
+      `);
+      if (schema < 2) this.db.exec(`
+        ALTER TABLE room ADD COLUMN wake_attempts INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE room ADD COLUMN wake_lease_until INTEGER NOT NULL DEFAULT 0;
+        CREATE INDEX member_session_history ON member(session_id, live);
+        PRAGMA user_version=2;
+      `);
+      if (schema < 3) this.db.exec(`
+        ALTER TABLE room ADD COLUMN wake_offer TEXT;
+        PRAGMA user_version=3;
+      `);
+      if (schema < 4) this.db.exec(`
+        ALTER TABLE room ADD COLUMN blocked_sessions TEXT;
+        ALTER TABLE room ADD COLUMN paused_from TEXT;
+        CREATE TABLE turn_commit (
+          room_id TEXT NOT NULL REFERENCES room(id),
+          turn INTEGER NOT NULL,
+          session_id TEXT NOT NULL,
+          digest TEXT NOT NULL,
+          event_seq INTEGER NOT NULL,
+          PRIMARY KEY (room_id, turn),
+          FOREIGN KEY (room_id,event_seq) REFERENCES event(room_id,seq)
+        );
+        PRAGMA user_version=4;
+      `);
+      if (schema < 5) this.db.exec(`
+        ALTER TABLE room ADD COLUMN start_digest TEXT;
+        ALTER TABLE room ADD COLUMN start_location TEXT;
+        ALTER TABLE room ADD COLUMN start_limit INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE room ADD COLUMN start_error TEXT;
+        ALTER TABLE member ADD COLUMN needs_creation INTEGER NOT NULL DEFAULT 0;
+        PRAGMA user_version=5;
+      `);
+      if (schema < 6) {
+        this.db.exec("ALTER TABLE member ADD COLUMN ignored_revision INTEGER");
+        const rooms = schema === 0 ? [] : this.all("SELECT id, high_water, quiet FROM room WHERE quiet>0 AND phase IN ('discussion','paused','waiting')");
+        for (const room of rooms) {
+          this.run(`UPDATE member SET ignored_revision=? WHERE room_id=? AND name IN (
+            SELECT author FROM event WHERE room_id=? AND kind='ignore_me' AND seq>? ORDER BY seq DESC LIMIT ?
+          )`, room.high_water, room.id, room.id, room.high_water, room.quiet);
+        }
+        this.db.exec("PRAGMA user_version=6");
+      }
+      if (schema < 7) {
+        this.db.exec("ALTER TABLE room ADD COLUMN host_spectates INTEGER NOT NULL DEFAULT 0");
+        this.db.exec("PRAGMA user_version=7");
+      }
+      if (schema < 8) {
+        this.db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+        this.db.exec("PRAGMA user_version=8");
+      }
+      if (schema < 9) {
+        this.db.exec(`CREATE TABLE IF NOT EXISTS invitation (
+          id TEXT PRIMARY KEY,
+          from_session TEXT NOT NULL,
+          from_name TEXT NOT NULL,
+          to_session TEXT NOT NULL,
+          topic TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          state TEXT NOT NULL DEFAULT 'pending'
+        )`);
+        this.db.exec("CREATE INDEX IF NOT EXISTS invitation_pending ON invitation(to_session, state)");
+        this.db.exec("PRAGMA user_version=9");
+      }
+      if (schema < 10) {
+        // Old delivering states carry no lease token; any deliverer from the
+        // previous version is gone, so return them to pending for a fresh claim.
+        this.db.exec(`UPDATE invitation SET state='pending' WHERE state LIKE 'delivering%'`);
+        this.db.exec("PRAGMA user_version=10");
+      }      if (schema < 11) {
+        // The state-first order serves the periodic pending sweep; the
+        // per-recipient query keeps using it through its state prefix.
+        this.db.exec("DROP INDEX IF EXISTS invitation_pending");
+        this.db.exec("CREATE INDEX invitation_pending ON invitation(state, to_session)");
+        this.db.exec("PRAGMA user_version=11");
+      }
+      if (schema < 12) {
+        this.db.exec("ALTER TABLE invitation ADD COLUMN revision INTEGER NOT NULL DEFAULT 1");
+        this.db.exec("ALTER TABLE invitation ADD COLUMN delivered_at INTEGER");
+        // Legacy delivered notes keep a NULL delivery time: dating them by
+        // creation would let the dated prune sweep delete notes that were only
+        // delivered today. They stay for the undated sweep instead.
+        this.db.exec("PRAGMA user_version=12");
+      }
+      if (schema < 13) {
+        // The summary turn is retired: rooms parked mid-summary keep their log
+        // and reopen as a sleeping room. Rooms paused from a summary are parked
+        // the same way — resuming into a summary phase has no scheduler left.
+        this.db.exec(`UPDATE room SET phase='sleeping', reason='all_ignored',
+          position=0, wake_claimed=0, wake_attempts=0, wake_lease_until=0,
+          read_through=NULL, wake_offer=NULL, blocked_sessions=NULL, paused_from=NULL
+          WHERE phase='summary' OR paused_from LIKE '%"phase":"summary"%'`);
+        this.db.exec("PRAGMA user_version=13");
+      }
+      if (schema < 14) {
+        // The busy-holder steer window: per member, which execution was
+        // notified (steer_since) and whether the host confirmed the delivery;
+        // per room, when the current window closes (steer_until). All survive a
+        // plugin restart, so the same busy work is never steered twice, while
+        // a notice that never reached the host is resent.
+        this.db.exec("ALTER TABLE member ADD COLUMN steer_since INTEGER NOT NULL DEFAULT 0");
+        this.db.exec("ALTER TABLE member ADD COLUMN steer_delivered INTEGER NOT NULL DEFAULT 0");
+        this.db.exec("ALTER TABLE room ADD COLUMN steer_until INTEGER NOT NULL DEFAULT 0");
+        this.db.exec("PRAGMA user_version=14");
+      }
+      if (schema < 15) {
+        // An earlier v14 draft stored the steer memory on the room instead of
+        // per member. Databases migrated by that draft carry the old column and
+        // miss the new ones: repair both shapes idempotently.
+        const roomCols = this.all("PRAGMA table_info(room)").map((column) => column.name);
+        const memberCols = this.all("PRAGMA table_info(member)").map((column) => column.name);
+        if (!memberCols.includes("steer_since")) {
+          this.db.exec("ALTER TABLE member ADD COLUMN steer_since INTEGER NOT NULL DEFAULT 0");
+        }
+        if (!memberCols.includes("steer_delivered")) {
+          this.db.exec("ALTER TABLE member ADD COLUMN steer_delivered INTEGER NOT NULL DEFAULT 0");
+        }
+        if (!roomCols.includes("steer_until")) {
+          this.db.exec("ALTER TABLE room ADD COLUMN steer_until INTEGER NOT NULL DEFAULT 0");
+        }
+        if (roomCols.includes("steer_since")) {
+          // Transient window state: dropping it is safe, the next busy spell
+          // simply gets a fresh steer.
+          this.db.exec("ALTER TABLE room DROP COLUMN steer_since");
+        }
+        this.db.exec("PRAGMA user_version=15");
+      }
+      if (schema < 16) {
+        // The user's explicit stop is remembered per member across restarts:
+        // a session the user interrupted is never woken by rotation, resend or
+        // a released wait until a new execution starts for it.
+        const memberCols = this.all("PRAGMA table_info(member)").map((column) => column.name);
+        if (!memberCols.includes("interrupted_since")) {
+          this.db.exec("ALTER TABLE member ADD COLUMN interrupted_since INTEGER NOT NULL DEFAULT 0");
+        }
+        this.db.exec("PRAGMA user_version=16");
+      }
+      if (schema < 17) {
+        // The execution the current round belongs to, remembered per member and
+        // kept across reads: a failure event only ends the round when it names
+        // this very execution, so stale failures from earlier work never cancel
+        // a round the holder is still working on.
+        const memberCols = this.all("PRAGMA table_info(member)").map((column) => column.name);
+        if (!memberCols.includes("round_since")) {
+          this.db.exec("ALTER TABLE member ADD COLUMN round_since INTEGER NOT NULL DEFAULT 0");
+        }
+        this.db.exec("PRAGMA user_version=17");
+      }
+      if (schema < 18) {
+        // Delivery attempts per steer registration, counted durably in SQLite:
+        // the first attempt is claimed transactionally before sending, so a
+        // reload or a parallel instance can never mistake a retry's refusal
+        // for the host's verdict on the first delivery.
+        const memberCols = this.all("PRAGMA table_info(member)").map((column) => column.name);
+        if (!memberCols.includes("steer_attempt")) {
+          this.db.exec("ALTER TABLE member ADD COLUMN steer_attempt INTEGER NOT NULL DEFAULT 0");
+          // A registration that reached v17 never counted attempts. One with
+          // an unconfirmed delivery has been attempted at least once, so a
+          // post-upgrade retry must never count as the first send.
+          this.db.exec("UPDATE member SET steer_attempt=1 WHERE steer_since>0 AND steer_delivered=0");
+        }
+        this.db.exec("PRAGMA user_version=18");
+      }
+      if (schema < 19) {
+        // The newest real execution start ever observed from host snapshots,
+        // per member and monotonic. It lives in the shared database so every
+        // plugin instance blocks stale terminal events against the same
+        // evidence, and it feeds the same transaction that handles them.
+        const memberCols = this.all("PRAGMA table_info(member)").map((column) => column.name);
+        if (!memberCols.includes("last_execution")) {
+          this.db.exec("ALTER TABLE member ADD COLUMN last_execution INTEGER NOT NULL DEFAULT 0");
+          // Existing steers observed a real execution start: seed the record
+          // with it so stale events are blocked from the first moment.
+          this.db.exec("UPDATE member SET last_execution=steer_since WHERE steer_since>last_execution");
+        }
+        this.db.exec("PRAGMA user_version=19");
+      }
+      if (schema < 20) {
+        // The execution the user stopped, remembered per member: resume checks
+        // compare against it instead of the event arrival time, so a stop
+        // whose interrupt arrived late can still be lifted by the newer
+        // execution the user started meanwhile. The arrival time stays only
+        // as diagnostics (interrupted_since).
+        const memberCols = this.all("PRAGMA table_info(member)").map((column) => column.name);
+        if (!memberCols.includes("interrupted_execution")) {
+          this.db.exec("ALTER TABLE member ADD COLUMN interrupted_execution INTEGER NOT NULL DEFAULT 0");
+        }
+        this.db.exec("PRAGMA user_version=20");
+      }
+  }
+
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.statements.clear();
+    // Bun keeps the file handle until all prepared statements are GC'd unless
+    // told to finalize them now; Node releases on close.
+    if (globalThis.Bun) this.db.close(true);
+    else this.db.close();
+  }
+
+  statement(sql) {
+    let prepared = this.statements.get(sql);
+    if (!prepared) {
+      prepared = this.db.prepare(sql);
+      this.statements.set(sql, prepared);
+    }
+    return prepared;
+  }
+
+  get(sql, ...args) { return this.statement(sql).get(...args); }
+  all(sql, ...args) { return this.statement(sql).all(...args); }
+  run(sql, ...args) { return this.statement(sql).run(...args); }
+
+  write(operation) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = operation();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      // The driver may have auto-rolled the transaction back already (constraint
+      // failure, I/O error): never let the rollback mask the original error.
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Nothing to roll back; the original error below is the real one.
+      }
+      throw error;
+    }
+  }
+
+  membership(session, id) {
+    const member = id
+      ? this.get("SELECT * FROM member WHERE session_id=? AND room_id=?", session, id)
+      : this.get("SELECT * FROM member WHERE session_id=? AND live=1", session);
+    requireBus(member, "This session is not a member of this discussion. Only the session that opened the room or was listed as a peer can read and speak in it. If a subagent opened the room, ask that subagent session to relay, or open your own room. Supply a room ID to inspect an archived room.");
+    return member;
+  }
+
+  room(id) {
+    const room = this.get("SELECT * FROM room WHERE id=?", id);
+    requireBus(room, "Discussion not found.");
+    return room;
+  }
+
+  members(id) {
+    return this.all("SELECT * FROM member WHERE room_id=? ORDER BY position", id);
+  }
+
+  liveMembers(id) {
+    return this.all("SELECT * FROM member WHERE room_id=? AND live=1 ORDER BY position", id);
+  }
+
+  list() {
+    return this.all("SELECT id, phase, turn, reason, created_at FROM room ORDER BY created_at DESC LIMIT 100");
+  }
+
+  liveSessions() {
+    return this.all("SELECT DISTINCT session_id AS id FROM member WHERE live=1").map((row) => row.id);
+  }
+
+  hasLiveMembership(session) {
+    return Boolean(this.get("SELECT 1 FROM member WHERE session_id=? AND live=1", session));
+  }
+
+  membershipState(session) {
+    const entry = this.get("SELECT live FROM member WHERE session_id=? ORDER BY live DESC LIMIT 1", session);
+    return entry ? (entry.live === 1 ? "live" : "archived") : "none";
+  }
+
+  append(id, turn, kind, author = null, text = null) {
+    const { seq } = this.get("SELECT COALESCE(MAX(seq),0)+1 AS seq FROM event WHERE room_id=?", id);
+    this.run("INSERT INTO event VALUES (?,?,?,?,?,?,?)", id, seq, turn, kind, author, text, this.now());
+    if (kind === "topic" || kind === "speech") {
+      this.run("UPDATE room SET high_water=? WHERE id=?", seq, id);
+    }
+    return seq;
+  }
+
+  enter(room, phase, position, turnsLeft, reason = null, delay = 0) {
+    const now = this.now();
+    this.run(`UPDATE room SET phase=?, turn=turn+1, position=?, turns_left=?,
+      deadline=?, wake_at=?, wake_claimed=0, wake_attempts=0, wake_lease_until=0,
+      read_through=NULL, wake_offer=NULL, blocked_sessions=NULL, paused_from=NULL, steer_until=0, reason=? WHERE id=?`,
+    phase, position, turnsLeft, now + room.turn_ms, now + delay, reason, room.id);
+  }
+
+  matchingStart(session, digests, fallback = null) {
+    const found = this.get(`SELECT r.id, r.start_digest, r.turn_ms, m.position FROM member m
+      JOIN room r ON r.id=m.room_id WHERE m.session_id=? AND m.live=1`, session);
+    if (!found) return null;
+    const variants = fallback ? [
+      ["v2", fallback.name, fallback.topic, found.turn_ms / 1000, fallback.spectate, fallback.peerSettings],
+      [fallback.name, fallback.topic, found.turn_ms / 1000, fallback.spectate, fallback.peerSettings],
+      [fallback.name, fallback.topic, 4, found.turn_ms / 1000, fallback.spectate,
+        fallback.peerSettings.map((entry) => [...entry, !entry[1]])],
+      [fallback.name, fallback.topic, 1000, found.turn_ms / 1000, fallback.spectate,
+        fallback.peerSettings.map((entry) => [...entry, !entry[1]])],
+    ] : [];
+    const matches = digests.includes(found.start_digest)
+      || variants.some((payload) =>
+        createHash("sha256").update(JSON.stringify(payload)).digest("hex") === found.start_digest);
+    requireBus(found.position === 0 && matches,
+      "You have an open discussion. Retry with the same parameters to rejoin it, or close it and open a new one.");
+    return this.inspect(found.id, session);
+  }
+
+  start({ members, topic, maxRounds = maxRoundsFuse, turnMs, request, spectate = false }) {
+    return this.write(() => {
+      if (request) {
+        const digests = request.digests ?? (request.digest ? [request.digest] : []);
+        const matching = this.matchingStart(members[0].session, digests, request.fallback ?? null);
+        if (matching) return matching;
+      }
+      requireBus(members.every((member) => !this.hasLiveMembership(member.session)), "A participant already has an open discussion.");
+      const rotating = members.length - Number(spectate);
+      requireBus(rotating >= 2, "A spectating host needs at least two participating peers.");
+      const id = randomUUID();
+      const now = this.now();
+      const turn = request ? 0 : 1;
+      this.run(`INSERT INTO room (id, phase, turn, position, turns_left, max_rounds, turn_ms, deadline, wake_at,
+        reason, created_at, start_digest, start_location, start_limit, host_spectates) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, request ? "starting" : "discussion", turn, spectate ? 1 : 0, rotating * maxRounds, maxRounds, turnMs,
+      request ? 0 : now + turnMs, request ? now : now + 3000, request ? "provisioning" : null, now,
+      (request?.digests ?? (request?.digest ? [request.digest] : []))[0] ?? null, request ? JSON.stringify(request.location) : null, request ? startAttemptLimit : 0,
+      Number(spectate));
+      for (const [position, member] of members.entries()) {
+        this.run("INSERT INTO member (room_id, session_id, position, name, agent, auto, needs_creation) VALUES (?,?,?,?,?,?,?)",
+          id, member.session, position, member.name, member.agent, Number(member.auto), Number(Boolean(member.needsCreation)));
+      }
+      const seq = this.append(id, turn, "topic", members[0].name, topic);
+      this.run("UPDATE room SET cycle_start=? WHERE id=?", seq, id);
+      return this.status(members[0].session, id);
+    });
+  }
+
+  claimStart(id) {
+    return this.write(() => {
+      const room = this.room(id);
+      const now = this.now();
+      if (room.phase !== "starting" || now < Math.max(room.wake_at, room.wake_lease_until)) return null;
+      if (room.wake_attempts >= room.start_limit) {
+        this.failStart(room, "Creation was interrupted on the final attempt.");
+        return null;
+      }
+      const attempt = room.wake_attempts + 1;
+      this.run("UPDATE room SET wake_attempts=?, wake_lease_until=?, reason='provisioning' WHERE id=?",
+        attempt, now + startLeaseMs, id);
+      return {
+        attempt,
+        location: JSON.parse(room.start_location),
+        members: this.members(id).filter((entry) => entry.live === 1),
+      };
+    });
+  }
+
+  ownsStart(id, attempt) {
+    const room = this.room(id);
+    return room.phase === "starting" && room.wake_attempts === attempt && room.wake_lease_until > this.now();
+  }
+
+  finishStart(id, attempt, error = null) {
+    return this.write(() => {
+      if (!this.ownsStart(id, attempt)) return false;
+      const room = this.room(id);
+      if (error === null) {
+        if (this.undermanned(room)) {
+          this.sleep(room, "last_member");
+        } else {
+          const first = room.host_spectates
+            ? this.members(id).find((candidate) => candidate.live === 1 && candidate.position > 0)
+            : this.members(id).find((candidate) => candidate.live === 1);
+          this.enter(room, "discussion", first.position, room.turns_left, null, 3000);
+        }
+        this.run("UPDATE room SET start_error=NULL WHERE id=?", id);
+      } else if (attempt >= room.start_limit) {
+        this.failStart(room, error);
+      } else {
+        const delay = 1000 * 2 ** Math.min(attempt - 1, 4);
+        this.append(id, room.turn, "start_error", null, error);
+        this.run(`UPDATE room SET start_error=?, wake_lease_until=0, wake_at=?, reason='creation_retry' WHERE id=?`,
+          error, this.now() + delay, id);
+      }
+      return true;
+    });
+  }
+
+  failStart(room, error) {
+    this.append(room.id, room.turn, "start_error", null, error);
+    this.run(`UPDATE room SET phase='start_failed', reason='creation_failed', start_error=?, wake_lease_until=0 WHERE id=?`,
+      error, room.id);
+  }
+
+  status(session, id, options = {}) {
+    const member = this.membership(session, id);
+    return this.inspect(member.room_id, member.session_id, options);
+  }
+
+  inspect(id, session, options = {}) {
+    const room = this.room(id);
+    const roster = this.members(id);
+    const active = activePhase(room.phase);
+    const blocked = room.blocked_sessions && new Set(JSON.parse(room.blocked_sessions));
+    const now = this.now();
+    const yours = active && session === roster[room.position].session_id;
+    const holder = roster[room.position]?.name;
+    let guidance = null;
+    if (room.phase === "discussion") {
+      guidance = yours
+        ? `Your turn (${room.turn}). Read the new entries, then mybuddies_say your point, or mybuddies_pass if you have nothing to add.`
+        : `It is ${holder}'s turn (${room.turn}). Keep working; you will be notified when it is yours.`;
+    } else if (room.phase === "waiting") {
+      const waitingFor = roster.filter((member) => blocked.has(member.session_id)).map((member) => member.name).join(", ");
+      guidance = `The room is waiting for ${waitingFor}. If you have something new to say, you may mybuddies_say right now; otherwise just wait.`;
+    } else if (room.phase === "sleeping") {
+      const seated = this.liveMembers(id);
+      const rotating = room.host_spectates ? seated.filter((member) => member.position > 0) : seated;
+      if (rotating.length >= 2) {
+        guidance = "The discussion is asleep. mybuddies_say with a new topic reopens it; any member may wake it.";
+      } else if (seated.length < 2) {
+        guidance = "You are the only remaining member. mybuddies_leave to close this room, then start a new discussion when others are available.";
+      } else {
+        // A spectating host with a single peer left: nobody can rotate.
+        guidance = "No peers remain in the rotation, so the discussion stays asleep. The host can mybuddies_close to release everyone, or a peer can mybuddies_leave.";
+      }
+    } else if (room.phase === "paused") {
+      guidance = "The discussion is paused. The host can mybuddies_control resume when ready.";
+    } else if (room.phase === "starting") {
+      guidance = "Peer sessions are being created. The first token is issued once all members are ready.";
+    } else if (room.phase === "start_failed") {
+      guidance = `Session creation failed: ${room.start_error ?? "unknown reason"}. The host can retry with mybuddies_control resume.`;
+    } else if (room.phase === "closed") {
+      guidance = "The room is closed and its log preserved. Start a new discussion whenever you like.";
+    }
+    return {
+      room: id, phase: room.phase, turn: room.turn, reason: room.reason,
+      hostSpectates: Boolean(room.host_spectates),
+      guidance,
+      holder: active ? roster[room.position].name : null,
+      yourTurn: yours,
+      deadline: active ? room.deadline : null,
+      ...(options.internal ? { turnsLeft: room.turns_left } : {}),
+      revision: room.high_water,
+      wakeAttempts: active ? (room.wake_attempts ?? 0) : null,
+      ...(blocked ? {
+        waitingFor: roster.filter((member) => blocked.has(member.session_id)).map((member) => member.name),
+      } : {}),
+      ...(room.paused_from ? { pausedFrom: JSON.parse(room.paused_from).phase } : {}),
+      ...(["starting", "start_failed"].includes(room.phase) ? {
+        creationAttempts: room.wake_attempts,
+        creationError: room.start_error,
+      } : {}),
+      members: roster.map(({ session_id, name, busy_until, cursor, ignored_revision, live }) =>
+        ({ session: session_id, name, busyUntil: busy_until, lastSpeech: cursor,
+          left: live === 0,
+          ...(ignored_revision !== undefined ? { ignoredCurrentRevision: ignored_revision === room.high_water } : {}) })),
+    };
+  }
+
+  history(id, after = 0, limit = 20) {
+    this.room(id);
+    return this.all("SELECT seq, turn, kind, author, text, time FROM event WHERE room_id=? AND seq>? ORDER BY seq LIMIT ?",
+      id, after, limit);
+  }
+
+  discussionAfter(id, from, count) {
+    return this.all(`SELECT seq, kind, author, text FROM event
+      WHERE room_id=? AND seq>? AND kind IN (${inspectedKinds}) ORDER BY seq LIMIT ?`, id, from, count);
+  }
+
+  recentSnippet(id) {
+    return this.get(`SELECT seq, kind, author, text FROM event
+      WHERE room_id=? AND kind IN (${inspectedKinds}) ORDER BY seq DESC LIMIT 1`, id);
+  }
+
+  readBase(room, member) {
+    // Never restart before the current cycle: a member who stayed silent in an
+    // earlier cycle must not have that whole history replayed as unread.
+    return Math.max(member.cursor, room.cycle_start - 1);
+  }
+
+  wakeOffer(room, member) {
+    if (room.wake_offer !== null) return JSON.parse(room.wake_offer);
+    // A retry must use the same payload even if a new topic arrived since the first claim.
+    if (room.wake_attempts > 0) return null;
+    const entries = this.discussionAfter(room.id, this.readBase(room, member), wakeDeltaEntries + 1);
+    if (entries.length > wakeDeltaEntries) return null;
+    // Hide the reader's own earlier entries: its cursor may sit before its own
+    // off-turn interjections, but re-showing them reads as foreign input. The
+    // opening topic of the cycle always stays.
+    const visible = entries.filter((entry) => entry.author !== member.name || entry.seq === room.cycle_start);
+    const offer = { receipt: randomUUID(), through: room.high_water, entries: visible };
+    const encoded = JSON.stringify(offer);
+    if (Buffer.byteLength(encoded) > wakeDeltaBytes) return null;
+    this.run("UPDATE room SET wake_offer=? WHERE id=?", encoded, room.id);
+    return offer;
+  }
+
+  offeredThrough(room, receipt) {
+    const offer = room.wake_offer === null ? null : JSON.parse(room.wake_offer);
+    requireBus(offer && offer.receipt === receipt, "The wake receipt is invalid for this turn. Call mybuddies_read without it.");
+    return offer.through;
+  }
+
+  read(session, { room: id, after, turn, receipt }, options = {}) {
+    return this.write(() => {
+      const member = this.membership(session, id);
+      const room = this.room(member.room_id);
+      const active = activePhase(room.phase);
+      const yours = active && room.position === member.position;
+      if (turn !== undefined) requireBus(yours && turn === room.turn, "That turn has ended or belongs to another participant.");
+      // The token decides who reads the discussion: an active room only serves
+      // its holder, so a member can never read ahead of its own turn. Waits,
+      // pauses and sleeping rooms stay open to any seated member.
+      if (turn === undefined && receipt === undefined && active && !yours) {
+        requireBus(false, "You do not hold the speaking token. Wait for your turn; the full delta is delivered with your wake.");
+      }
+      // The steer window guards the read itself, whatever parameters it comes
+      // with: once the window closes the turn has moved on. The bound is
+      // inclusive, exactly like dispatch, logging and committing.
+      if (yours && room.steer_until > 0 && this.now() >= room.steer_until) {
+        requireBus(false,
+          "The token has moved on: this round was skipped while you were busy. Wait for your next turn.");
+      }
+      // A successful read of the current token makes the reading execution the
+      // round's execution: continuing a read round in a newer execution moves
+      // the marker, so a later failure of that execution is matched to it.
+      // The move is monotonic within the round — a read fed by a lagging
+      // event cache can never write an older execution over a newer one.
+      // Reading progress stays independent and is never reset by this.
+      if (yours && options.busySince > 0 && options.busySince > member.round_since) {
+        this.run("UPDATE member SET round_since=? WHERE room_id=? AND position=?",
+          options.busySince, room.id, member.position);
+      }
+      const base = yours ? this.readBase(room, member) : member.cursor;
+      let offered = base;
+      if (receipt !== undefined) {
+        requireBus(yours && turn === room.turn, "Use a wake receipt with its current speaking turn.");
+        offered = this.offeredThrough(room, receipt);
+      }
+      const progress = yours ? room.read_through : null;
+      const continuation = Math.max(progress ?? base, offered);
+      if (yours && after !== undefined) {
+        requireBus(after <= continuation, `Use after=${continuation} to continue this turn's reading.`);
+      }
+      const from = after ?? offered;
+      const ceiling = Math.max(base, room.high_water);
+      requireBus(from >= base && from <= ceiling, "The requested cursor is outside the discussion.");
+      const rows = this.discussionAfter(room.id, from, limits.page + 1);
+      const more = rows.length > limits.page;
+      const entries = rows.slice(0, limits.page);
+      const through = more ? entries.at(-1).seq : ceiling;
+      if (yours && from <= continuation && through > (progress ?? -1)) {
+        this.run("UPDATE room SET read_through=? WHERE id=?", through, room.id);
+      }
+      // Reading within the window locks the token for this holder and proves it
+      // can respond mid-work: clear this member's memory only.
+      if (yours && room.steer_until > 0) {
+        this.run("UPDATE room SET steer_until=0 WHERE id=?", room.id);
+      }
+      if (yours) {
+        this.run("UPDATE member SET steer_since=0, steer_delivered=0 WHERE room_id=? AND position=?",
+          room.id, member.position);
+      }
+      return {
+        room: room.id, phase: room.phase, turn: room.turn, yourTurn: yours,
+        after: from, nextAfter: through, more, entries,
+      };
+    });
+  }
+
+  requireActiveTurn(room, member, turn) {
+    requireBus(activePhase(room.phase) && room.turn === turn
+      && room.position === member.position,
+    "That speaking token is no longer valid for this session.");
+  }
+
+  commitDigest(action, value, receipt) {
+    return createHash("sha256").update(JSON.stringify([action, value, receipt ?? null])).digest("hex");
+  }
+
+  committed(room, session, turn, digest) {
+    return this.get(`SELECT e.seq, e.kind FROM turn_commit c JOIN event e
+      ON e.room_id=c.room_id AND e.seq=c.event_seq
+      WHERE c.room_id=? AND c.turn=? AND c.session_id=? AND c.digest=?`, room.id, turn, session, digest);
+  }
+
+  recordCommit(room, session, turn, digest, seq) {
+    this.run("INSERT INTO turn_commit VALUES (?,?,?,?,?)", room.id, turn, session, digest, seq);
+  }
+
+  // The shared off-turn path for say without a turn and for the host-only post
+  // entry: wake a sleeping room, or interject a topic without moving the token.
+  offTurnSay(room, member, session, text, ownerOnly = false) {
+    requireBus(room.phase !== "closed", "This room is archived.");
+    requireBus(!ownerOnly || member.position === 0, "Only the opening session can post topics to this room.");
+    requireBus(member.live === 1, "You have left this room. Open a new discussion instead.");
+    const underlying = room.paused_from ? JSON.parse(room.paused_from).phase : room.phase;
+    if (room.phase === "sleeping") {
+      // Any seated member may reopen a sleeping room: the wake text becomes
+      // the new cycle's topic, and the token goes to the next peer so the
+      // waker is never woken with an empty delta about its own words.
+      const seated = this.liveMembers(room.id);
+      const rotating = room.host_spectates ? seated.filter((candidate) => candidate.position > 0) : seated;
+      requireBus(rotating.length >= 2,
+        "Not enough seated members to reopen the discussion. Leave or close this room and open a new discussion.");
+      const seq = this.append(room.id, room.turn + 1, "topic", member.name, text);
+      this.run("UPDATE room SET cycle_start=? WHERE id=?", seq, room.id);
+      // The waker voiced the new revision — unless it is the spectating host,
+      // who never votes. Its cursor still advances so its own words are not
+      // shown back to it.
+      if (room.host_spectates && member.position === 0) {
+        this.run("UPDATE member SET cursor=? WHERE room_id=? AND position=?", seq, room.id, member.position);
+      } else {
+        this.run("UPDATE member SET cursor=?, ignored_revision=? WHERE room_id=? AND position=?",
+          seq, seq, room.id, member.position);
+      }
+      const mine = rotating.findIndex((candidate) => candidate.position === member.position);
+      const wakePosition = rotating[(mine + 1) % rotating.length]?.position ?? rotating[0].position;
+      this.enter(room, "discussion", wakePosition, (seated.length - Number(room.host_spectates)) * room.max_rounds, null, 3000);
+      return this.inspect(room.id, session);
+    }
+    requireBus(member.position === 0 || room.phase === "waiting",
+      "You do not hold the speaking token. Only the opening session can speak off-turn, or any member while the room waits for a busy participant.");
+    // A retry replays when the latest content is the same words from the same
+    // author: an omitted-turn speech retried right after handing the token off,
+    // and audit events in between, both match. A peer's speech in between is a
+    // new context, so the interjection stands.
+    const latest = this.get(`SELECT seq, author, text FROM event WHERE room_id=?
+      AND kind IN ('topic','speech') ORDER BY seq DESC LIMIT 1`, room.id);
+    if (latest && latest.author === member.name && latest.text === text) {
+      return { ...this.inspect(room.id, session), replayed: latest.seq };
+    }
+    const seq = this.append(room.id, room.turn, "topic", member.name, text);
+    if (underlying === "waiting") {
+      // A waiting-room interjection voices the revision it just created, but
+      // the cursor stays put: the speaker must still read the peers' entries
+      // it has not confirmed, and its own words are filtered from its wake.
+      if (!(room.host_spectates && member.position === 0)) {
+        this.run("UPDATE member SET ignored_revision=? WHERE room_id=? AND position=?",
+          seq, room.id, member.position);
+      }
+      this.releaseWait(room);
+    }
+    return this.inspect(room.id, session);
+  }
+
+  requireCurrentRead(room, receipt) {
+    const read = receipt === undefined ? room.read_through
+      : Math.max(room.read_through ?? -1, this.offeredThrough(room, receipt));
+    requireBus(read === room.high_water,
+      "Read all current entries with mybuddies_read before committing. If your wake included a receipt, pass it to read only the newer entries.");
+  }
+
+  say(session, { room: id, turn, text, receipt }) {
+    return this.write(() => {
+      const member = this.membership(session, id);
+      const room = this.room(member.room_id);
+      if (turn === undefined) {
+        const active = activePhase(room.phase);
+        if (active && room.position === member.position) {
+          // Holding the token: an omitted turn is the same as speaking on it.
+          turn = room.turn;
+        } else {
+          return this.offTurnSay(room, member, session, text);
+        }
+      }
+      const digest = this.commitDigest("say", text, receipt);
+      const prior = this.committed(room, session, turn, digest);
+      if (prior) return { published: prior.seq, kind: prior.kind, replayed: true, ...this.inspect(room.id, session) };
+      this.requireActiveTurn(room, member, turn);
+      this.requireCurrentRead(room, receipt);
+      const kind = "speech";
+      // A steer window that expired unread moved the turn on: no stale receipt
+      // or leftover context may publish on it.
+      if (member.steer_since > 0 && room.steer_until > 0
+        && this.now() >= room.steer_until && room.read_through === null) {
+        requireBus(false, "The token has moved on: this round was skipped while you were busy. Wait for your next turn.");
+      }
+      const seq = this.append(room.id, turn, kind, member.name, text);
+      this.recordCommit(room, session, turn, digest, seq);
+      this.run("UPDATE member SET cursor=? WHERE room_id=? AND position=?", seq, room.id, member.position);
+      // A direct commit proves the holder can respond mid-work: clear this
+      // member's steer memory so its next busy spell gets a fresh window, and
+      // the round's execution marker with it.
+      this.run("UPDATE member SET steer_since=0, steer_delivered=0, round_since=0, steer_attempt=0 WHERE room_id=? AND position=?",
+        room.id, member.position);
+      // The speech itself is the speaker's stance on the current revision, so
+      // it is never woken again for a formality vote.
+      this.run("UPDATE member SET ignored_revision=? WHERE room_id=? AND position=?", seq, room.id, member.position);
+      this.advance(room, kind);
+      return { published: seq, kind, ...this.inspect(room.id, session) };
+    });
+  }
+
+  pass(session, { room: id, turn, outcome, receipt }) {
+    return this.write(() => {
+      const member = this.membership(session, id);
+      const room = this.room(member.room_id);
+      const digest = this.commitDigest("pass", outcome, receipt);
+      const prior = this.committed(room, session, turn, digest);
+      if (prior) return { accepted: prior.seq, kind: prior.kind, replayed: true, ...this.inspect(room.id, session) };
+      this.requireActiveTurn(room, member, turn);
+      // The steer deadline governs every commit on this round: a stale receipt
+      // cannot speak, skip or approve past it.
+      if (member.steer_since > 0 && room.steer_until > 0
+        && this.now() >= room.steer_until && room.read_through === null) {
+        requireBus(false, "The token has moved on: this round was skipped while you were busy. Wait for your next turn.");
+      }
+      if (outcome === "approve") {
+        // An explicit approval of the version just read closes the discussion
+        // for good: the log is preserved and every seat is released.
+        this.requireCurrentRead(room, receipt);
+        this.append(room.id, room.turn, "approved", member.name);
+        this.append(room.id, room.turn, "closed", member.name);
+        this.enter(room, "closed", 0, 0, "approved");
+        this.run("UPDATE member SET live=0 WHERE room_id=?", room.id);
+        const seq = room.high_water;
+        this.recordCommit(room, session, turn, digest, seq);
+        return { accepted: seq, kind: outcome, ...this.inspect(room.id, session) };
+      }
+      if (outcome === "ignore_me") {
+        this.requireCurrentRead(room, receipt);
+        this.run("UPDATE member SET ignored_revision=? WHERE room_id=? AND position=?",
+          room.high_water, room.id, member.position);
+      }
+      const seq = this.finishWithoutSpeech(room, member, outcome);
+      this.recordCommit(room, session, turn, digest, seq);
+      // A direct commit proves the holder can respond mid-work.
+      this.run("UPDATE member SET steer_since=0, steer_delivered=0, round_since=0, steer_attempt=0 WHERE room_id=? AND position=?",
+        room.id, member.position);
+      return { accepted: seq, kind: outcome, ...this.inspect(room.id, session) };
+    });
+  }
+
+  finishWithoutSpeech(room, member, outcome) {
+    // The round's execution marker dies with the round: a failure arriving
+    // after this settlement can no longer be matched to anything.
+    this.run("UPDATE member SET round_since=0, steer_attempt=0 WHERE room_id=? AND position=?",
+      room.id, member.position);
+    const seq = this.append(room.id, room.turn, outcome, member.name);
+    this.advance(room, outcome);
+    return seq;
+  }
+
+  advance(room, outcome) {
+    const members = this.members(room.id).filter((member) => member.live === 1);
+    const rotating = room.host_spectates ? members.filter((member) => member.position > 0) : members;
+    // Defense in depth: every entry into a rotating discussion keeps at least
+    // two rotating members. If any future path shrinks the roster mid-turn,
+    // park the room instead of spinning a one-person discussion.
+    if (rotating.length < 2) {
+      this.sleep(room, "last_member");
+      return;
+    }
+    const left = room.turns_left - Number(outcome !== "busy" && outcome !== "unavailable"
+      && outcome !== "already_ignored" && outcome !== "left");
+    // A speech has just advanced high_water beyond every existing vote.
+    const unanimous = outcome !== "speech" && rotating.every((member) => member.ignored_revision === room.high_water);
+    if (unanimous || left === 0) {
+      const reason = unanimous ? "all_ignored" : "round_limit";
+      this.append(room.id, room.turn, "converged", null, reason);
+      this.sleep(room, reason);
+      return;
+    }
+    const index = rotating.findIndex((candidate) => candidate.position === room.position);
+    // A departed holder is no longer in the pool: hand the token to the first
+    // seated member after its old seat, wrapping to the pool start.
+    const next = index >= 0
+      ? rotating[(index + 1) % rotating.length]
+      : (rotating.find((candidate) => candidate.position > room.position) ?? rotating[0]);
+    const blocked = outcome === "speech" ? [] : this.blockedSweep(room, members);
+    if (blocked.length === 0) {
+      this.enter(room, "discussion", next?.position, left);
+      return;
+    }
+    this.append(room.id, room.turn, "waiting", null, "participants_busy");
+    this.enter(room, "waiting", next?.position, left, "participants_busy");
+    const retryAt = Math.min(this.nextParkedCheck(blocked), this.now() + 250);
+    this.run("UPDATE room SET blocked_sessions=?, wake_at=? WHERE id=?",
+      JSON.stringify(blocked.map((member) => member.session_id)), retryAt, room.id);
+  }
+
+  blockedSweep(room, members) {
+    const rotating = members.length - Number(room.host_spectates);
+    const events = this.all(`SELECT kind,author FROM event WHERE room_id=? AND kind IN
+      ('busy','ignore_me','already_ignored','pass','timeout','unavailable','operator_skip','topic','speech',
+      'waiting','resumed','paused','vote_retracted')
+      ORDER BY seq DESC LIMIT ?`, room.id, rotating);
+    if (events.length !== rotating || events.some(({ kind }) => !blockedOutcomes.has(kind))) return [];
+    // Unavailable members block like busy ones: probing them at a low rate is
+    // far cheaper than skipping their turn and burning the round budget.
+    const blocked = new Set(events
+      .filter((event) => event.kind === "busy" || event.kind === "unavailable")
+      .map((event) => event.author));
+    return members.filter((member) => blocked.has(member.name));
+  }
+
+  nextParkedCheck(members) {
+    const now = this.now();
+    return Math.min(now + parkedRecheckMs, ...members.map((member) => member.busy_until).filter((until) => until > now));
+  }
+
+  parkedMembers(id, expectedTurn) {
+    const room = this.room(id);
+    if (room.phase !== "waiting" || room.turn !== expectedTurn) return [];
+    const blocked = new Set(JSON.parse(room.blocked_sessions));
+    return this.members(id).filter((member) => blocked.has(member.session_id) && member.live === 1);
+  }
+
+  isParked(session) {
+    const waiting = this.all("SELECT blocked_sessions FROM room WHERE phase='waiting' AND blocked_sessions IS NOT NULL");
+    return waiting.some((row) => JSON.parse(row.blocked_sessions).includes(session));
+  }
+
+  recheckParked(id, expectedTurn, readySession, snapshotSince) {
+    return this.write(() => {
+      const members = this.parkedMembers(id, expectedTurn);
+      if (!members.length) return false;
+      const ready = members.find((member) => member.session_id === readySession
+        && member.busy_until <= this.now() && member.interrupted_since === 0
+        // The snapshot must not predate the shared execution record: a stale
+        // idle snapshot never releases a wait the newer execution still owns.
+        && !(snapshotSince !== undefined && snapshotSince < member.last_execution));
+      if (!ready) {
+        if (readySession === undefined) this.run("UPDATE room SET wake_at=? WHERE id=?", this.nextParkedCheck(members), id);
+        return false;
+      }
+      const room = this.room(id);
+      this.append(id, room.turn, "resumed", ready.name, "participant_available");
+      this.resumeRotation(room, room.position);
+      return true;
+    });
+  }
+
+  sleep(room, reason) {
+    this.append(room.id, room.turn, "sleep", null, reason);
+    this.enter(room, "sleeping", 0, 0, reason);
+  }
+
+  undermanned(room) {
+    const seated = this.liveMembers(room.id);
+    const rotating = room.host_spectates ? seated.filter((candidate) => candidate.position > 0) : seated;
+    return rotating.length < 2;
+  }
+
+  // The pool a discussion token may ever rest on: everyone, minus the
+  // spectating host when it does not rotate. Every seat recalculation must go
+  // through this so a host seat is never handed a speaking token.
+  rotatingPool(room) {
+    const live = this.liveMembers(room.id);
+    return room.host_spectates ? live.filter((candidate) => candidate.position > 0) : live;
+  }
+
+  // Every path that can re-enter an active rotation must park the room when
+  // fewer than two rotating members remain: a one-person discussion spins
+  // forever, and an empty one crashes the seat update.
+  resumeRotation(room, position) {
+    if (this.undermanned(room)) {
+      this.sleep(room, "last_member");
+      return;
+    }
+    this.enter(room, "discussion", position, room.turns_left);
+  }
+
+  releaseWait(room) {
+    if (room.phase === "paused") {
+      this.run("UPDATE room SET paused_from=?, blocked_sessions=NULL WHERE id=?",
+        JSON.stringify({ phase: "discussion", reason: null }), room.id);
+    } else {
+      this.resumeRotation(room, room.position);
+    }
+  }
+
+  post(session, { room: id, text }) {
+    return this.write(() => {
+      const member = this.membership(session, id);
+      const room = this.room(member.room_id);
+      return this.offTurnSay(room, member, session, text, true);
+    });
+  }
+
+  availability(session, { room: id, busySeconds, reconsider }) {
+    return this.write(() => {
+      const member = this.membership(session, id);
+      requireBus(member.live, "This room is archived.");
+      const room = this.room(member.room_id);
+      const priorPhase = room.paused_from ? JSON.parse(room.paused_from).phase : room.phase;
+      if (reconsider) {
+        requireBus(priorPhase === "discussion" || priorPhase === "waiting", "Votes can be withdrawn while a discussion is in progress.");
+      }
+      const hasCurrentVote = member.ignored_revision === room.high_water;
+      const withdrewVote = reconsider && hasCurrentVote;
+      const busyUntil = busySeconds === undefined ? member.busy_until : busySeconds === 0 ? 0 : this.now() + busySeconds * 1000;
+      this.run("UPDATE member SET busy_until=?, ignored_revision=? WHERE room_id=? AND position=?",
+        busyUntil, reconsider ? null : member.ignored_revision,
+        member.room_id, member.position);
+      if (withdrewVote) this.append(room.id, room.turn, "vote_retracted", member.name);
+      if (busyUntil > this.now() && room.position === member.position && activePhase(room.phase)
+        && !(room.phase === "discussion" && hasCurrentVote && !withdrewVote)) {
+        this.finishWithoutSpeech(room, member, this.now() >= room.deadline ? "timeout" : "busy");
+      }
+      if (withdrewVote && priorPhase === "waiting") this.releaseWait(room);
+      else if (room.phase === "waiting") this.run("UPDATE room SET wake_at=? WHERE id=?", this.now(), room.id);
+      return this.inspect(member.room_id, session);
+    });
+  }
+
+  control(session, { room: id, action, turn }) {
+    return this.write(() => {
+      const member = this.membership(session, id);
+      requireBus(member.position === 0, "Only the opening session can control this discussion.");
+      const room = this.room(member.room_id);
+      if (turn !== undefined) requireBus(turn === room.turn, "The room has moved to a different turn.");
+      if (action === "pause") {
+        if (room.phase === "paused") return this.inspect(room.id, session);
+        requireBus(activePhase(room.phase) || room.phase === "waiting", "Only an active or waiting room can pause.");
+        const paused = { phase: room.phase, reason: room.reason };
+        this.append(room.id, room.turn, "paused", member.name);
+        this.enter(room, "paused", room.position, room.turns_left, "owner_paused");
+        this.run("UPDATE room SET paused_from=?, blocked_sessions=? WHERE id=?",
+          JSON.stringify(paused), room.blocked_sessions, room.id);
+      } else if (action === "resume") {
+        if (room.phase === "start_failed") {
+          this.append(room.id, room.turn, "start_retried", member.name);
+          this.run(`UPDATE room SET phase='starting', reason='provisioning', wake_at=?, start_limit=?, start_error=NULL WHERE id=?`,
+            this.now(), room.wake_attempts + startAttemptLimit, room.id);
+          return this.inspect(room.id, session);
+        }
+        requireBus(room.phase === "paused" || room.phase === "waiting", "The room is not paused or waiting.");
+        const prior = room.paused_from ? JSON.parse(room.paused_from) : { phase: "discussion", reason: null };
+        this.append(room.id, room.turn, "resumed", member.name, "owner_requested");
+        if (prior.phase === "discussion") {
+          this.resumeRotation(room, room.position);
+        } else if (prior.phase === "waiting") {
+          if (this.undermanned(room)) this.sleep(room, "last_member");
+          else {
+            this.enter(room, prior.phase, room.position, room.turns_left, prior.reason);
+            this.run("UPDATE room SET blocked_sessions=? WHERE id=?", room.blocked_sessions, room.id);
+          }
+        } else {
+          this.enter(room, prior.phase, room.position, room.turns_left, prior.reason);
+        }
+      } else {
+        requireBus(action === "skip" && turn !== undefined && activePhase(room.phase),
+          "Skipping requires the exact turn of an active room.");
+        const holder = this.get("SELECT * FROM member WHERE room_id=? AND position=?", room.id, room.position);
+        this.finishWithoutSpeech(room, holder, "operator_skip");
+      }
+      return this.inspect(room.id, session);
+    });
+  }
+
+  archive(session, id) {
+    return this.write(() => {
+      const member = this.membership(session, id);
+      requireBus(member.position === 0, "Only the room host can close this discussion. Use mybuddies_leave to exit instead.");
+      const room = this.room(member.room_id);
+      if (room.phase !== "closed") {
+        this.append(room.id, room.turn, "closed", member.name);
+        this.enter(room, "closed", 0, 0, "owner_closed");
+        this.run("UPDATE member SET live=0 WHERE room_id=?", room.id);
+      }
+      return this.inspect(room.id, session);
+    });
+  }
+
+  leave(session, id) {
+    return this.write(() => {
+      const member = this.membership(session, id);
+      let room = this.room(member.room_id);
+      requireBus(room.phase !== "closed", "This room is archived.");
+      // Repeats are a no-op: the seat is already released and the departure was
+      // already recorded and announced.
+      if (member.live !== 1) {
+        return { ...this.inspect(room.id, session), departed: false, undermanned: this.undermanned(room) };
+      }
+      const successor = member.position === 0
+        ? this.members(room.id).filter((candidate) => candidate.live === 1 && candidate.position > 0)
+          .sort((a, b) => a.position - b.position)[0]
+        : null;
+      // Mark the seat empty first: every transition below must see the room
+      // without the departing member (rotations, unanimity, blockers).
+      this.run("UPDATE member SET live=0 WHERE room_id=? AND position=?", room.id, member.position);
+      // A holder leaving hands the token off before the seat changes, even past
+      // its deadline: the room must never point at a departed seat. A summarizer
+      // A holder leaving hands the token off before the seat changes, even past
+      // its deadline: the room must never point at a departed seat.
+      if (activePhase(room.phase) && room.position === member.position) {
+        this.finishWithoutSpeech(room, member, "left");
+        room = this.room(room.id);
+      } else {
+        this.append(room.id, room.turn, "left", member.name);
+      }
+      // A paused room may still point at the departed holder; move the seat
+      // within the rotation pool only.
+      if (room.phase === "paused" && room.position === member.position) {
+        const pool = this.rotatingPool(room)
+          .filter((candidate) => candidate.position !== member.position);
+        const next = pool.find((candidate) => candidate.position > member.position) ?? pool[0];
+        this.run("UPDATE room SET position=? WHERE id=?", next?.position ?? 0, room.id);
+      }
+      if (member.position === 0) {
+        if (successor) {
+          // The opener leaving hands the host seat to the next live member. A
+          // spectating host seat is handed over as a participating seat, so the
+          // rotation pool keeps every remaining member.
+          this.append(room.id, room.turn, "owner_left", member.name, successor.name);
+          const old = successor.position;
+          this.run("UPDATE member SET position=-1 WHERE room_id=? AND position=0", room.id);
+          this.run("UPDATE member SET position=0 WHERE room_id=? AND position=?", room.id, old);
+          this.run("UPDATE member SET position=?, live=0 WHERE room_id=? AND position=-1", old, room.id);
+          this.run("UPDATE room SET host_spectates=0 WHERE id=?", room.id);
+          // Keep the current holder seat pointed at the same member across the
+          // swap. A sleeping seat has no holder; keep it on the host seat.
+          const current = this.room(room.id);
+          if (current.phase === "sleeping") {
+            this.run("UPDATE room SET position=0 WHERE id=?", room.id);
+          } else if (current.position === 0) this.run("UPDATE room SET position=? WHERE id=?", old, room.id);
+          else if (current.position === old) this.run("UPDATE room SET position=0 WHERE id=?", room.id);
+        } else {
+          this.append(room.id, room.turn, "closed", member.name);
+          this.enter(room, "closed", 0, 0, "owner_closed");
+          this.run("UPDATE member SET live=0 WHERE room_id=?", room.id);
+        }
+      }
+      // A room must not keep waiting for a member who just left, even across a pause.
+      const priorWaiting = room.phase === "waiting"
+        || (room.phase === "paused" && (JSON.parse(room.paused_from ?? '{"phase":"discussion"}').phase === "waiting"));
+      if (priorWaiting && room.blocked_sessions !== null) {
+        const blocked = JSON.parse(room.blocked_sessions).filter((session) => session !== member.session_id);
+        if (blocked.length === 0) {
+          if (room.phase === "waiting") {
+            const pool = this.rotatingPool(room);
+            const index = pool.findIndex((candidate) => candidate.position >= room.position);
+            const next = (index >= 0 ? pool[index] : pool[0])?.position ?? 0;
+            this.resumeRotation(room, next);
+            room = this.room(room.id);
+          } else {
+            this.run("UPDATE room SET paused_from=?, blocked_sessions=NULL WHERE id=?",
+              JSON.stringify({ phase: "discussion", reason: null }), room.id);
+          }
+        } else {
+          this.run("UPDATE room SET blocked_sessions=?, wake_at=? WHERE id=?",
+            JSON.stringify(blocked), this.now(), room.id);
+        }
+      }
+      // Defense in depth: an empty room closes itself.
+      if (room.phase !== "closed") {
+        const { remaining } = this.get("SELECT COUNT(*) AS remaining FROM member WHERE room_id=? AND live=1", room.id);
+        if (remaining === 0) {
+          this.append(room.id, room.turn, "closed", member.name);
+          this.enter(room, "closed", 0, 0, "owner_closed");
+          room = this.room(room.id);
+        }
+      }
+      // A room's seat must always point at a seated member, or the scheduler
+      // finds nothing to run even when the wait can resolve.
+      let currentRoom = this.room(room.id);
+      if (currentRoom.phase === "waiting" || activePhase(currentRoom.phase)) {
+        const seated = this.members(currentRoom.id).some((candidate) =>
+          candidate.position === currentRoom.position && candidate.live === 1);
+        if (!seated) {
+          const pool = this.rotatingPool(currentRoom);
+          const index = pool.findIndex((candidate) => candidate.position >= currentRoom.position);
+          const next = (index >= 0 ? pool[index] : pool[0])?.position ?? 0;
+          this.run("UPDATE room SET position=? WHERE id=?", next, currentRoom.id);
+        }
+      }
+      // A single remaining rotating member has nobody to rotate with: park the
+      // room asleep instead of spinning a one-person discussion or waiting
+      // forever.
+      currentRoom = this.room(room.id);
+      if ((currentRoom.phase === "discussion" || currentRoom.phase === "waiting")
+        && this.undermanned(currentRoom)) {
+        this.sleep(currentRoom, "last_member");
+        currentRoom = this.room(room.id);
+      }
+      return {
+        ...this.inspect(currentRoom.id, session),
+        departed: true,
+        undermanned: this.undermanned(currentRoom),
+      };
+    });
+  }
+
+  prune(id, { dryRun = false } = {}) {
+    return this.write(() => {
+      const room = this.room(id);
+      requireBus(room.phase === "closed", "Only an archived room can be pruned.");
+      const { members } = this.get("SELECT COUNT(*) AS members FROM member WHERE room_id=?", id);
+      const { events } = this.get("SELECT COUNT(*) AS events FROM event WHERE room_id=?", id);
+      if (dryRun) return { room: id, members, events };
+      this.run("DELETE FROM turn_commit WHERE room_id=?", id);
+      this.run("DELETE FROM event WHERE room_id=?", id);
+      this.run("DELETE FROM member WHERE room_id=?", id);
+      this.run("DELETE FROM room WHERE id=?", id);
+      return { room: id, members, events };
+    });
+  }
+
+  projectPath() {
+    try {
+      return this.get("SELECT value FROM meta WHERE key='project'")?.value ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  invite(fromSession, fromName, toSession, topic) {
+    return this.write(() => {
+      // Refresh an existing queued note (pending or already claimed): the new
+      // text replaces the old one under a new revision, while the claim's state
+      // is left untouched so the in-flight snapshot cannot mark the refreshed
+      // text delivered.
+      const existing = this.get(`SELECT id FROM invitation WHERE from_session=? AND to_session=?
+        AND (state='pending' OR state LIKE 'claimed:%')`, fromSession, toSession);
+      if (existing) {
+        this.run("UPDATE invitation SET topic=?, from_name=?, created_at=?, revision=revision+1 WHERE id=?",
+          topic, fromName, this.now(), existing.id);
+        return existing.id;
+      }
+      const id = randomUUID();
+      this.run(`INSERT INTO invitation (id, from_session, from_name, to_session, topic, created_at, state)
+        VALUES (?,?,?,?,?,?,'pending')`, id, fromSession, fromName, toSession, topic, this.now());
+      return id;
+    });
+  }
+
+  pendingInvitations(session) {
+    return this.all(`SELECT id, from_session, from_name, to_session, topic, created_at, revision FROM invitation
+      WHERE to_session=? AND state='pending' ORDER BY created_at`, session);
+  }
+
+  pendingInvitationsAll() {
+    // Recover claims whose delivery never finished (crash or unload): a claim
+    // older than a minute is stale and returns to pending. Legacy 'delivering'
+    // states from versions without a lease token are stale by definition and
+    // never match a current claim, so they are swept back as well.
+    this.run(`UPDATE invitation SET state='pending' WHERE state='delivering'
+      OR (state LIKE 'delivering:%' AND CAST(substr(state, 12) AS INTEGER) < ?)
+      OR (state LIKE 'claimed:%:%'
+        AND CAST(substr(state, 9, instr(substr(state, 9), ':') - 1) AS INTEGER) < ?)`,
+    this.now() - 60_000, this.now() - 60_000);
+    return this.all(`SELECT id, from_session, from_name, to_session, topic, created_at, revision FROM invitation
+      WHERE state='pending' ORDER BY created_at`);
+  }
+
+  markInvitationDelivered(id, token, revision, topic, fromName) {
+    return this.write(() => {
+      // Only the claimed snapshot may confirm. The revision guards refreshes
+      // from this version, and the topic/name comparison additionally catches
+      // refreshes written by older builds that never bump the revision — the
+      // hot-upgrade window must not let the old text mark the new one delivered.
+      const row = this.get(`SELECT revision, topic, from_name FROM invitation WHERE id=? AND state LIKE 'claimed:%:' || ?`,
+        id, token);
+      if (!row) return;
+      if (row.revision === revision && row.topic === topic && row.from_name === fromName) {
+        this.run("UPDATE invitation SET state='delivered', delivered_at=? WHERE id=?", this.now(), id);
+      } else {
+        this.run("UPDATE invitation SET state='pending' WHERE id=?", id);
+      }
+    });
+  }
+
+  claimInvitation(id) {
+    return this.write(() => {
+      const token = randomUUID();
+      const result = this.run(`UPDATE invitation SET state=? WHERE id=? AND (state='pending'
+        OR (state LIKE 'claimed:%:%'
+          AND CAST(substr(state, 9, instr(substr(state, 9), ':') - 1) AS INTEGER) < ?))`,
+      `claimed:${this.now()}:${token}`, id, this.now() - 60_000);
+      if (result.changes !== 1) return null;
+      return {
+        token,
+        invitation: this.get(`SELECT id, from_session, from_name, to_session, topic, created_at, revision
+          FROM invitation WHERE id=?`, id),
+      };
+    });
+  }
+
+  cancelInvitation(id) {
+    return this.write(() => {
+      // Retire the note as delivered so the prune sweep can remove it; there is
+      // no session left that could ever receive it.
+      this.run("UPDATE invitation SET state='delivered', delivered_at=? WHERE id=? AND state='pending'",
+        this.now(), id);
+    });
+  }
+
+  releaseInvitation(id, token) {
+    return this.write(() => {
+      this.run("UPDATE invitation SET state='pending' WHERE id=? AND state LIKE 'claimed:%:' || ?", id, token);
+    });
+  }
+
+  closedRooms() {
+    return this.all(`SELECT room.id, room.created_at,
+      (SELECT MAX(time) FROM event e WHERE e.room_id = room.id AND e.kind='closed') AS closed_at,
+      (SELECT COUNT(*) FROM event e WHERE e.room_id = room.id) AS events
+      FROM room WHERE room.phase='closed' ORDER BY room.created_at`);
+  }
+
+  pruneClosed(before, { dryRun = false } = {}) {
+    return this.write(() => {
+      const rooms = this.closedRooms().filter((room) => before === undefined
+        || (room.closed_at ?? room.created_at) < before);
+      const noteFilter = before === undefined
+        ? "state='delivered'"
+        : "state='delivered' AND delivered_at IS NOT NULL AND delivered_at < ?";
+      const noteArgs = before === undefined ? [] : [before];
+      const { invitations } = this.get(`SELECT COUNT(*) AS invitations FROM invitation WHERE ${noteFilter}`, ...noteArgs);
+      if (dryRun) {
+        return {
+          rooms: rooms.length,
+          events: rooms.reduce((sum, room) => sum + room.events, 0),
+          invitations,
+        };
+      }
+      for (const room of rooms) {
+        this.run("DELETE FROM turn_commit WHERE room_id=?", room.id);
+        this.run("DELETE FROM event WHERE room_id=?", room.id);
+        this.run("DELETE FROM member WHERE room_id=?", room.id);
+        this.run("DELETE FROM room WHERE id=?", room.id);
+      }
+      this.run(`DELETE FROM invitation WHERE ${noteFilter}`, ...noteArgs);
+      return {
+        rooms: rooms.length,
+        events: rooms.reduce((sum, room) => sum + room.events, 0),
+        invitations,
+      };
+    });
+  }
+
+  schedule() {
+    const now = this.now();
+    const starting = this.all(`SELECT r.id, r.turn, r.phase, r.deadline, r.blocked_sessions,
+      '' AS session_id, '' AS name, NULL AS agent, 0 AS busy_until, 0 AS repeat_vote,
+      max(r.wake_at, r.wake_lease_until) AS ready_at
+      FROM room r WHERE r.phase='starting'`);
+    const rotating = this.all(`SELECT r.id, r.turn, r.phase, r.deadline, r.blocked_sessions,
+        m.session_id, m.name, m.agent, m.busy_until,
+        (r.phase='discussion' AND m.ignored_revision IS r.high_water) AS repeat_vote,
+        CASE
+          WHEN r.phase='waiting' THEN r.wake_at
+          WHEN r.phase='discussion' AND m.ignored_revision=r.high_water THEN ?
+          WHEN m.busy_until > ? THEN min(r.deadline, ?)
+          WHEN r.wake_claimed=0 AND r.read_through IS NULL
+            THEN min(r.deadline, max(r.wake_at, r.wake_lease_until))
+          ELSE r.deadline
+        END AS ready_at
+      FROM room r JOIN member m ON r.id=m.room_id AND r.position=m.position
+      WHERE r.phase IN ('discussion','waiting') AND m.live=1`, now, now, now);
+    return [...starting, ...rotating];
+  }
+
+  dispatch(id, expectedTurn, state, { retryable = false, busySince, includeDelta = false, openingGrace = false, snapshotSince } = {}) {
+    return this.write(() => {
+      const room = this.room(id);
+      if (room.turn !== expectedTurn || !activePhase(room.phase)) return null;
+      const member = this.get("SELECT * FROM member WHERE room_id=? AND position=?", id, room.position);
+      const now = this.now();
+      // A snapshot older than the shared execution record is stale: it decides
+      // nothing this tick, whatever the state says — a lagging idle snapshot
+      // can neither settle an open steer window nor hand the token on.
+      if (snapshotSince !== undefined && snapshotSince < member.last_execution) return null;
+      if (room.phase === "discussion" && member.ignored_revision === room.high_water) {
+        this.finishWithoutSpeech(room, member, "already_ignored");
+        return null;
+      }
+      // A session the user explicitly stopped is never woken or steered, no
+      // matter what the host reports: the round ends here until a new
+      // execution starts for it.
+      if (member.interrupted_since > 0) {
+        this.finishWithoutSpeech(room, member, "busy");
+        return null;
+      }
+      // The steer window settles before anything else. Once it expires unread
+      // the turn is forfeited no matter the session's state. While it is open:
+      // - same busy execution: wait, or resend the bodyless notice (stable id);
+      // - a new busy execution: fall through to the busy branch for a fresh
+      //   chance under the original deadline;
+      // - idle with the notice enqueued: give the host a chance to continue
+      //   the inbox (OpenCode does this naturally), never resume it ourselves;
+      // - idle without an enqueued notice, or archived/unavailable: forfeit
+      //   conservatively — a user-stopped session must never be restarted;
+      // - unknown: re-check inside the window.
+      if (member.steer_since > 0 && room.steer_until > 0 && room.read_through === null) {
+        if (now >= room.steer_until) {
+          this.finishWithoutSpeech(room, member, "busy");
+          return null;
+        }
+        if (state === "busy" && member.steer_since === busySince) {
+          // Confirmed enqueued: wait silently for the read. Explicitly
+          // rejected: no point retrying this window either. Only an unknown
+          // outcome is resent under its stable id (the host dedupes).
+          if (member.steer_delivered !== 0) return { waitUntil: room.steer_until };
+          return { steer: true, waitUntil: room.steer_until };
+        }
+        if (state !== "busy") {
+          if (state === "idle" && member.steer_delivered === 1) {
+            return { waitUntil: room.steer_until };
+          }
+          if (state === "unknown") {
+            return { waitUntil: Math.min(room.steer_until, now + recheckMs) };
+          }
+          this.finishWithoutSpeech(room, member, "busy");
+          return null;
+        }
+        // A new busy execution falls through to the busy branch below.
+      }
+      if (now >= room.deadline || member.busy_until > now) {
+        // A holder still executing past its deadline is deep in thought, not
+        // silent: wait for its execution to settle so its speech stays valid.
+        // The hold applies only to a round this session was actually woken for,
+        // and only within a hard cap so a stuck call cannot park the room.
+        if (state === "busy" && member.busy_until <= now && busySince !== undefined
+          && (room.wake_claimed === 1 || room.read_through !== null)
+          && now - room.deadline <= longThoughtCapMs) {
+          return { waitUntil: now + recheckMs };
+        }
+        const kind = state === "busy" || member.busy_until > now ? "busy" : "timeout";
+        this.finishWithoutSpeech(room, member, kind);
+        return null;
+      }
+      if (state === "unknown") return { waitUntil: this.now() + 1000 };
+      if (state === "expire" || room.wake_claimed || room.read_through !== null
+        || now < Math.max(room.wake_at, room.wake_lease_until)) return null;
+
+      // A retry can see the execution started by its own earlier admission. The
+      // busy work may be this very wake (a crash replay) or unrelated tasks:
+      // either way the wake itself must not be re-queued, and no confirmation is
+      // owed. The session advancing the turn on its own proves the wake landed;
+      // otherwise the sweep retries once it settles.
+      const retry = retryable && room.wake_attempts > 0;
+      if (state === "busy" && retry) {
+        return { waitUntil: Math.min(room.deadline, now + recheckMs) };
+      }
+      if (state === "busy" && !retry) {
+        // The opening session started this execution before the room existed; it is
+        // about to make its opening speech, not doing independent work. Wait for the
+        // execution to settle instead of skipping the turn. Hosts without a busy
+        // timestamp (OpenCode 1) declare openingGrace to get the same wait.
+        const openingOwner = room.turn === 1 && member.position === 0
+          && ((busySince !== undefined && busySince <= room.created_at) || openingGrace);
+        if (openingOwner) return { waitUntil: now + recheckMs };
+        // A room just resumed from a wait: the holder was idle a moment ago and may
+        // be running a short task before responding. Wait for it to settle instead
+        // of skipping the turn and losing the wake window again. The grace is
+        // bounded: only the immediately preceding turn's resume counts, and only
+        // within a short window after it.
+        const recentResumed = this.get(`SELECT time, turn FROM event WHERE room_id=? AND kind='resumed'
+          ORDER BY seq DESC LIMIT 1`, room.id);
+        if (recentResumed && busySince !== undefined
+          && recentResumed.turn === room.turn - 1
+          && now - recentResumed.time <= resumedGraceMs
+          && busySince >= recentResumed.time) {
+          return { waitUntil: now + recheckMs };
+        }
+        const recent = this.get(`SELECT time FROM event WHERE room_id=? AND author=?
+          AND kind IN ('speech','pass','ignore_me') AND time>=?
+          ORDER BY seq DESC LIMIT 1`, room.id, member.name, busySince ?? now - speakerGraceMs);
+        if (recent) {
+          const waitUntil = (busySince === undefined ? recent.time : room.wake_at) + speakerGraceMs;
+          if (waitUntil > now) return { waitUntil };
+        }
+      }
+      if (state === "busy" && !retry) {
+        // A busy holder gets one bounded chance to pick the token up from within
+        // its running work. The window closes once at the earlier of the turn
+        // deadline and the 30-second grace, survives restarts, and is never
+        // extended: reading, waiting and resending all use the same deadline.
+        if (busySince !== undefined && room.read_through === null) {
+          // A snapshot whose execution predates the shared monotonic record is
+          // stale: it can never re-register the round, overwrite the marker or
+          // send a second notice — the newer execution keeps its steer.
+          if (member.last_execution > busySince) return null;
+          // Each execution gets exactly one bounded chance. Delivery states:
+          // 0 = outcome unknown, 1 = confirmed enqueued, 2 = explicitly
+          // rejected. Only a confirmed notice counts as spent; an unknown
+          // outcome is also spent conservatively once the window closes
+          // (resending a fresh notice would risk a duplicate the host may
+          // have kept), while an explicit rejection keeps the chance unused.
+          if (member.steer_since === busySince) {
+            if (room.steer_until > 0) {
+              if (member.steer_delivered !== 0) return { waitUntil: room.steer_until };
+              return { steer: true, waitUntil: room.steer_until };
+            }
+            // Window settled.
+            if (member.steer_delivered !== 2) {
+              this.finishWithoutSpeech(room, member, "busy");
+              return null;
+            }
+            // Explicitly rejected: a later round reopens the window.
+          }
+          const until = member.steer_since === busySince
+            ? Math.min(room.deadline, now + busySteerWindowMs)
+            : (room.steer_until > 0 ? room.steer_until : Math.min(room.deadline, now + busySteerWindowMs));
+          if (room.steer_until === 0) {
+            this.run("UPDATE room SET steer_until=? WHERE id=?", until, id);
+          }
+          this.run("UPDATE member SET steer_since=?, steer_delivered=0, round_since=?, steer_attempt=0 WHERE room_id=? AND position=?",
+            busySince, busySince, room.id, member.position);
+          return { steer: true, waitUntil: until };
+        }
+        this.finishWithoutSpeech(room, member, "busy");
+        return null;
+      }
+      if (state === "unavailable" || state === "deleted" || state === "archived") {
+        this.finishWithoutSpeech(room, member, "unavailable");
+        return null;
+      }
+      const attempt = room.wake_attempts + 1;
+      const offer = includeDelta ? this.wakeOffer(room, member) : null;
+      this.run("UPDATE room SET wake_claimed=?, wake_attempts=?, wake_lease_until=? WHERE id=?",
+        retryable ? 0 : 1, attempt, retryable ? Math.min(room.deadline, now + wakeLeaseMs) : 0, id);
+      return offer ? { attempt, offer } : { attempt };
+    });
+  }
+
+  // Claims this delivery attempt transactionally: the counter says which
+  // attempt of the current registration this send is, across reloads and
+  // parallel instances. The claim re-validates everything the dispatch
+  // decided on — a pause, a turn change, an expired window or a state another
+  // instance already wrote makes the claim fail and no notice goes out.
+  claimSteerAttempt(id, turn, sessionId, busySince) {
+    return this.write(() => {
+      const room = this.room(id);
+      if (room.turn !== turn || !activePhase(room.phase)) return null;
+      const member = this.get("SELECT * FROM member WHERE room_id=? AND session_id=?", id, sessionId);
+      if (!member || member.position !== room.position) return null;
+      if (member.steer_since !== busySince || member.steer_delivered !== 0) return null;
+      // A newer execution recorded after the registration voids the claim:
+      // the old notice must never reach an execution it does not belong to.
+      if (busySince < member.last_execution) return null;
+      if (room.steer_until === 0 || this.now() >= room.steer_until) return null;
+      this.run("UPDATE member SET steer_attempt=steer_attempt+1 WHERE room_id=? AND session_id=? AND steer_since=?",
+        id, sessionId, busySince);
+      const row = this.get("SELECT steer_attempt AS attempt, steer_delivered AS delivered FROM member WHERE room_id=? AND session_id=?",
+        id, sessionId);
+      return row ?? null;
+    });
+  }
+
+  steerDelivered(id, turn, sessionId, busySince, outcome = 1) {
+    this.write(() => {
+      // A receipt only confirms the delivery it belongs to: the room must still
+      // be on the same turn and the member on the same notified execution.
+      // outcome: 1 = confirmed enqueued, 2 = explicitly rejected by the host.
+      const room = this.room(id);
+      if (room.turn !== turn) return;
+      if (outcome === 1) {
+        this.run("UPDATE member SET steer_delivered=1 WHERE room_id=? AND session_id=? AND steer_since=?",
+          id, sessionId, busySince);
+        return;
+      }
+      // A rejection only counts as the host's verdict on the FIRST attempt of
+      // this registration: it can neither overwrite a confirmation another
+      // instance already wrote, nor reclassify a prior unknown outcome.
+      this.run("UPDATE member SET steer_delivered=2 WHERE room_id=? AND session_id=? AND steer_since=?"
+        + " AND steer_attempt=1 AND steer_delivered=0",
+        id, sessionId, busySince);
+    });
+  }
+
+  // The user explicitly stopped this session's execution. The stop is durable
+  // and gates every wake path (rotation, resend, released waits) until a new
+  // execution starts. If the session is the current holder — read or not —
+  // the round ends immediately: the token is handed on by commitment, not by
+  // how many pages were read. The caller must name the stopped execution: the
+  // adapter drops the identity of every event older than the current
+  // execution, so a defined identity proves this was a genuine stop of the
+  // session's current execution — a stale round marker (an earlier execution)
+  // never shields it.
+  interruptSeat(session, busySince) {
+    return this.write(() => {
+      const member = this.get("SELECT * FROM member WHERE session_id=? AND live=1", session);
+      if (!member) return false;
+      // A delayed leftover that cannot name its execution neither ends the
+      // round nor blocks the newer execution.
+      if (busySince === undefined) return false;
+      // Newer execution evidence — the shared monotonic record from host
+      // snapshots, plus the bus's own steer markers — proves this interrupt
+      // belongs to older work: it is ignored entirely, even when the event
+      // arrived before the new execution's start event.
+      if (member.last_execution > busySince) return false;
+      if (member.steer_since > busySince || member.round_since > busySince) return false;
+      this.run("UPDATE member SET interrupted_since=?, interrupted_execution=? WHERE room_id=? AND position=?",
+        this.now(), busySince, member.room_id, member.position);
+      const room = this.room(member.room_id);
+      if (!activePhase(room.phase) || room.position !== member.position) return false;
+      this.finishWithoutSpeech(room, member, "busy");
+      return true;
+    });
+  }
+
+  // A reliable start event settles three things in one transaction: the
+  // shared execution record advances (whether or not the member holds the
+  // token), the durable stop lifts only on evidence newer than the stopped
+  // execution, and the round binds to the new work when the member holds it.
+  executionStarted(session, since) {
+    if (since === undefined) return false;
+    return this.write(() => {
+      const member = this.get("SELECT * FROM member WHERE session_id=? AND live=1", session);
+      if (!member) return false;
+      let changed = false;
+      if (since > member.last_execution) {
+        this.run("UPDATE member SET last_execution=? WHERE room_id=? AND position=?",
+          since, member.room_id, member.position);
+        changed = true;
+      }
+      // The stop lifts only when the start is verifiably newer than the
+      // stopped execution. A stop migrated from v19 has no execution record:
+      // it stays stopped and falls back to the arrival time as its lower
+      // bound — only evidence newer than the stop itself counts.
+      if (member.interrupted_since > 0
+        && since > (member.interrupted_execution > 0 ? member.interrupted_execution : member.interrupted_since)) {
+        this.run("UPDATE member SET interrupted_since=0, interrupted_execution=0 WHERE room_id=? AND position=?",
+          member.room_id, member.position);
+        changed = true;
+      }
+      const room = this.room(member.room_id);
+      if (activePhase(room.phase) && room.position === member.position
+        && since > member.round_since) {
+        this.run("UPDATE member SET round_since=? WHERE room_id=? AND position=?",
+          since, member.room_id, member.position);
+        changed = true;
+      }
+      return changed;
+    });
+  }
+
+  // Records the newest real execution start the host snapshot has shown,
+  // monotonically per member, in the shared database: every plugin instance
+  // then blocks stale terminal events against the same evidence.
+  recordExecution(session, since) {
+    if (!(since > 0)) return;
+    this.write(() => {
+      this.run("UPDATE member SET last_execution=? WHERE session_id=? AND live=1 AND last_execution<?",
+        since, session, since);
+    });
+  }
+
+  // An execution that failed can process no notice. Only a failure belonging
+  // to the very execution this round belongs to ends it early: the caller must
+  // name the failed execution, it must match the round's recorded one, and no
+  // newer execution may have been observed. A stale failure — or one that
+  // cannot name its execution — never cancels a round the holder is still
+  // working on.
+  forfeitSeat(session, busySince) {
+    return this.write(() => {
+      const member = this.get("SELECT * FROM member WHERE session_id=? AND live=1", session);
+      if (!member) return false;
+      const room = this.room(member.room_id);
+      if (!activePhase(room.phase) || room.position !== member.position) return false;
+      if (member.round_since === 0) return false;
+      if (busySince === undefined || busySince !== member.round_since) return false;
+      if (member.last_execution > busySince) return false;
+      this.finishWithoutSpeech(room, member, "busy");
+      return true;
+    });
+  }
+
+  // The host knows the session ran again after the stop (a real execution
+  // start newer than the stopped execution): the user resumed it while the
+  // plugin was away, so the durable stop is stale and must be lifted. Legacy
+  // idle transitions never arrive here — only real execution starts do, and
+  // a v19 stop without an execution record stays stopped until newer evidence.
+  reconcileStop(session, lastExecution) {
+    if (!(lastExecution > 0)) return false;
+    return this.write(() => {
+      const member = this.get("SELECT * FROM member WHERE session_id=? AND live=1", session);
+      if (!member || member.interrupted_since === 0) return false;
+      const stopped = member.interrupted_execution > 0 ? member.interrupted_execution : member.interrupted_since;
+      if (!(lastExecution > stopped)) return false;
+      this.run("UPDATE member SET interrupted_since=0, interrupted_execution=0 WHERE room_id=? AND position=?",
+        member.room_id, member.position);
+      return true;
+    });
+  }
+
+  deliveryFinished(id, turn, attempt, error = null) {
+    this.write(() => {
+      const room = this.room(id);
+      if (room.turn !== turn || room.wake_attempts !== attempt) return;
+      if (error === null) {
+        this.run("UPDATE room SET wake_claimed=1, wake_lease_until=0 WHERE id=?", id);
+        return;
+      }
+      this.append(id, turn, "wake_error", null, error);
+      if (!room.wake_claimed) {
+        const retryAt = Math.min(room.deadline, this.now() + 1000 * 2 ** Math.min(attempt - 1, 3));
+        this.run("UPDATE room SET wake_lease_until=? WHERE id=?", retryAt, id);
+      }
+    });
+  }
+}
