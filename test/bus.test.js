@@ -244,7 +244,7 @@ test("a replacement scheduler recovers an unacknowledged lease and ignores a sta
   assert.equal(replacement.status("B").wakeAttempts, 0);
 });
 
-test("legacy schema migrates in place and retains a previously claimed V1 wake", async (t) => {
+test("a pre-1.0 database is refused with a clear message", async (t) => {
   const fx = await fixture(t);
   const { bus } = fx;
   const { room } = start(bus, ["A", "B"]);
@@ -279,19 +279,15 @@ test("legacy schema migrates in place and retains a previously claimed V1 wake",
   } finally {
     legacy.close();
   }
+  // The read-only preview keeps working for inspection, but a live open
+  // refuses to upgrade anything older than the first release.
   const preview = await openBus(fx.path, { readOnly: true });
   try {
     assert.equal(preview.get("PRAGMA user_version").user_version, 1);
-    assert.equal(preview.status("A").wakeAttempts, 0);
   } finally {
     preview.close();
   }
-  const migrated = await fx.open();
-  assert.equal(migrated.room(room).wake_claimed, 1);
-  assert.equal(migrated.status("A").wakeAttempts, 0);
-  assert.deepEqual(due(migrated), []);
-  assert.equal(speak(migrated, "A", "Kept the discussion").holder, "B");
-  assert.equal(readAll(migrated, "B")[0].text, "Opening topic");
+  await assert.rejects(() => fx.open(), /predates MyBuddies 1\.0\.0/);
 });
 
 test("existing sessions join like any other roster entry", async (t) => {
@@ -1082,51 +1078,6 @@ test("withdrawing a vote in a paused wait reopens on resume and replay never res
   assert.equal(bus.status("A").members[0].ignoredCurrentRevision, false);
   assert.equal(bus.control("A", { room, action: "resume" }).phase, "discussion");
   assert.equal(speak(bus, "A", "Proposed revision").holder, "B");
-});
-
-test("schema 5 migration carries only the active sequence of current-revision votes", async (t) => {
-  const fx = await fixture(t);
-  const { bus } = fx;
-  const { room } = start(bus);
-  readAll(bus, "A");
-  bus.pass("A", { room, turn: 1, outcome: "ignore_me" });
-  speak(bus, "B", "This changes the revision");
-  readAll(bus, "C");
-  const vote = { room, turn: 3, outcome: "ignore_me" };
-  bus.pass("C", vote);
-  const paused = bus.control("A", { room, action: "pause" });
-  fx.close(bus);
-  const legacy = new DatabaseSync(fx.path);
-  try {
-    legacy.exec(`ALTER TABLE member DROP COLUMN ignored_revision;
-      ALTER TABLE invitation DROP COLUMN revision;
-      ALTER TABLE invitation DROP COLUMN delivered_at;
-      ALTER TABLE member DROP COLUMN steer_since;
-      ALTER TABLE member DROP COLUMN steer_delivered;
-      ALTER TABLE room DROP COLUMN steer_until;
-      DROP INDEX invitation_pending;
-      ALTER TABLE room ADD COLUMN quiet INTEGER NOT NULL DEFAULT 0;
-      ALTER TABLE room DROP COLUMN host_spectates;
-      DROP TABLE meta;
-      PRAGMA user_version=5;`);
-    legacy.prepare("UPDATE room SET quiet=1 WHERE id=?").run(room);
-  } finally {
-    legacy.close();
-  }
-  const migrated = await fx.open();
-  const recovered = migrated.status("A");
-  assert.equal(recovered.turn, paused.turn);
-  assert.equal(recovered.revision, paused.revision);
-  assert.deepEqual(recovered.members.map((member) => member.ignoredCurrentRevision), [false, false, true]);
-  assert.equal(migrated.pass("C", vote).replayed, true);
-  assert.deepEqual(migrated.all("PRAGMA foreign_key_check"), []);
-  migrated.control("A", { room, action: "resume" });
-  for (const actor of ["A", "B"]) {
-    const { turn } = migrated.status(actor);
-    readAll(migrated, actor);
-    migrated.pass(actor, { room, turn, outcome: "ignore_me" });
-  }
-  assert.equal(migrated.status("A").reason, "all_ignored");
 });
 
 test("spectating host keeps the pair rotation between peers until they converge", async (t) => {
@@ -2452,10 +2403,10 @@ test("a prune preview reports counts without deleting", async (t) => {
   assert.equal(bus.get("SELECT COUNT(*) AS c FROM room").c, 1);
 });
 
-test("a read-write open refuses to migrate an old schema unless asked", async (t) => {
+test("a pre-1.0 read-write open is refused both ways", async (t) => {
   const fx = await fixture(t);
   const { bus } = fx;
-  const invited = bus.invite("X", "X", "Y", "留言");
+  bus.invite("X", "X", "Y", "留言");
   fx.close(bus);
   const legacy = new DatabaseSync(fx.path);
   try {
@@ -2470,10 +2421,10 @@ test("a read-write open refuses to migrate an old schema unless asked", async (t
   } finally {
     legacy.close();
   }
+  // Management mode asks for an explicit migrate; the live open refuses the
+  // pre-release schema outright with a clear message.
   await assert.rejects(() => openBus(fx.path, { clock: () => 0, migrate: false }), /migrate/);
-  const migrated = await openBus(fx.path, { clock: () => 0 });
-  assert.equal(migrated.get("PRAGMA user_version").user_version, 20);
-  migrated.close();
+  await assert.rejects(() => openBus(fx.path, { clock: () => 0 }), /predates MyBuddies 1\.0\.0/);
 });
 
 test("every remaining member learns when a departure parks the room", async (t) => {
@@ -2683,34 +2634,6 @@ test("a waiting room losing its last free peer parks asleep", async (t) => {
   assert.deepEqual(bus.status("main").waitingFor, ["dev"]);
   bus.leave("reviewer", room);
   assert.equal(bus.status("main").phase, "sleeping");
-});
-
-test("legacy delivered notes without a date survive dated prunes", async (t) => {
-  const fx = await fixture(t);
-  const { bus } = fx;
-  const invited = bus.invite("X", "X", "Y", "留言");
-  fx.close(bus);
-  const legacy = new DatabaseSync(fx.path);
-  try {
-    legacy.exec("ALTER TABLE invitation DROP COLUMN revision");
-    legacy.exec("ALTER TABLE invitation DROP COLUMN delivered_at");
-    legacy.exec("ALTER TABLE member DROP COLUMN steer_since");
-    legacy.exec("ALTER TABLE member DROP COLUMN steer_delivered");
-    legacy.exec("ALTER TABLE room DROP COLUMN steer_until");
-    legacy.exec("DROP INDEX invitation_pending");
-    legacy.exec("CREATE INDEX invitation_pending ON invitation(state, to_session)");
-    legacy.exec("PRAGMA user_version=11");
-    legacy.prepare("UPDATE invitation SET state='delivered' WHERE id=?").run(invited);
-  } finally {
-    legacy.close();
-  }
-  const migrated = await fx.open();
-  const { delivered_at } = migrated.get("SELECT delivered_at FROM invitation WHERE id=?", invited);
-  assert.equal(delivered_at, null);
-  const result = migrated.pruneClosed(migrated.now() - 30 * 86400_000);
-  assert.equal(result.invitations, 0);
-  assert.equal(migrated.get("SELECT COUNT(*) AS c FROM invitation").c, 1);
-  fx.close(migrated);
 });
 
 test("an unavailable holder parks the round instead of burning the budget", async (t) => {
@@ -2973,32 +2896,6 @@ test("a legacy refresh resends under a new message id", async (t) => {
   assert.notEqual(received[0].messageId, received[1].messageId);
 });
 
-test("v13 parks rooms paused from a summary", async (t) => {
-  const fx = await fixture(t);
-  const { bus } = fx;
-  const { room } = start(bus, ["A", "B"]);
-  fx.close(bus);
-  const legacy = new DatabaseSync(fx.path);
-  try {
-    legacy.exec("ALTER TABLE invitation DROP COLUMN revision");
-    legacy.exec("ALTER TABLE invitation DROP COLUMN delivered_at");
-    legacy.exec("ALTER TABLE member DROP COLUMN steer_since");
-    legacy.exec("ALTER TABLE member DROP COLUMN steer_delivered");
-    legacy.exec("ALTER TABLE room DROP COLUMN steer_until");
-    legacy.exec("DROP INDEX invitation_pending");
-    legacy.exec("PRAGMA user_version=11");
-    legacy.prepare("UPDATE room SET phase='paused', paused_from=?, reason='owner_paused' WHERE id=?")
-      .run(JSON.stringify({ phase: "summary", reason: null }), room);
-  } finally {
-    legacy.close();
-  }
-  const migrated = await fx.open();
-  const state = migrated.room(room);
-  assert.equal(state.phase, "sleeping");
-  assert.equal(state.paused_from, null);
-  fx.close(migrated);
-});
-
 test("a stale resume cannot hold a busy skip forever", async (t) => {
   const { bus, advance } = await fixture(t);
   const { room } = start(bus, ["A", "B"]);
@@ -3088,35 +2985,6 @@ test("a mismatched retry reports the open discussion, not the old-plugin error",
     request: { digests: ["d1"], location: { directory: "/t" } } });
   assert.throws(() => bus.start({ members, topic: "T2", maxRounds: 2, turnMs: 10_000,
     request: { digests: ["d2"], location: { directory: "/t" } } }), /open discussion/);
-});
-
-test("v6 migration backfills ignored_revision for waiting rooms too", async (t) => {
-  const fx = await fixture(t);
-  const { bus } = fx;
-  const { room } = start(bus, ["A", "B"], 2);
-  readAll(bus, "A");
-  bus.pass("A", { room, turn: 1, outcome: "ignore_me" });
-  fx.close(bus);
-  const legacy = new DatabaseSync(fx.path);
-  try {
-    legacy.exec("ALTER TABLE member DROP COLUMN ignored_revision");
-    legacy.exec("ALTER TABLE invitation DROP COLUMN revision");
-    legacy.exec("ALTER TABLE invitation DROP COLUMN delivered_at");
-    legacy.exec("ALTER TABLE member DROP COLUMN steer_since");
-    legacy.exec("ALTER TABLE member DROP COLUMN steer_delivered");
-    legacy.exec("ALTER TABLE room DROP COLUMN steer_until");
-    legacy.exec("DROP INDEX invitation_pending");
-    legacy.exec("ALTER TABLE room ADD COLUMN quiet INTEGER NOT NULL DEFAULT 0");
-    legacy.exec("ALTER TABLE room DROP COLUMN host_spectates");
-    legacy.exec("DROP TABLE meta");
-    legacy.exec("PRAGMA user_version=5");
-    legacy.prepare("UPDATE room SET quiet=1 WHERE id=?").run(room);
-  } finally {
-    legacy.close();
-  }
-  const migrated = await fx.open();
-  assert.equal(migrated.get("SELECT ignored_revision AS i FROM member WHERE room_id=? AND name='A'", room).i, migrated.room(room).high_water);
-  fx.close(migrated);
 });
 
 test("a busy holder gets one bodyless steer and a bounded window", async (t) => {
@@ -3257,7 +3125,7 @@ test("an undelivered steer is resent within its window after a restart", async (
   assert.equal(reopened.get("SELECT steer_delivered AS d FROM member WHERE room_id=? AND name='B'", room).d, 1);
 });
 
-test("v15 repairs a database migrated by the v14 room-level draft", async (t) => {
+test("a v15 database is refused as pre-1.0", async (t) => {
   const fx = await fixture(t);
   const { bus } = fx;
   const { room } = start(bus, ["A", "B"]);
@@ -3274,15 +3142,7 @@ test("v15 repairs a database migrated by the v14 room-level draft", async (t) =>
   } finally {
     legacy.close();
   }
-  const migrated = await fx.open();
-  assert.equal(migrated.get("PRAGMA user_version").user_version, 20);
-  const roomCols = migrated.all("PRAGMA table_info(room)").map((column) => column.name);
-  const memberCols = migrated.all("PRAGMA table_info(member)").map((column) => column.name);
-  assert.ok(!roomCols.includes("steer_since"), roomCols.join(","));
-  assert.ok(roomCols.includes("steer_until"));
-  assert.ok(memberCols.includes("steer_since") && memberCols.includes("steer_delivered"));
-  assert.equal(migrated.room(room).steer_until, 0);
-  fx.close(migrated);
+  await assert.rejects(() => fx.open(), /predates MyBuddies 1\.0\.0/);
 });
 
 test("a restart mid-window keeps waiting instead of skipping", async (t) => {

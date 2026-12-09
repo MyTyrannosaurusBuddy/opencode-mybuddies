@@ -111,24 +111,40 @@ class Bus {
   migrate() {
       const schema = this.get("PRAGMA user_version").user_version;
       requireBus(schema <= schemaVersion, "This bus was created by a newer MyBuddies version.");
+      // MyBuddies 1.0.0 is the first release: databases from the pre-release
+      // era (schema 1-15) are no longer upgraded in place. Every released
+      // version starts at schema 16; anything older must be archived with a
+      // pre-1.0 build or rebuilt from a fresh state directory.
+      requireBus(schema === 0 || schema >= 16,
+        `The database uses schema v${schema}, which predates MyBuddies 1.0.0 and can no longer be upgraded in place. ` +
+        "Archive it with a pre-1.0 plugin build, or point MyBuddies at a fresh state directory.");
       if (schema === 0) this.db.exec(`
         CREATE TABLE room (
           id TEXT PRIMARY KEY, phase TEXT NOT NULL, turn INTEGER NOT NULL,
           position INTEGER NOT NULL, turns_left INTEGER NOT NULL, max_rounds INTEGER NOT NULL,
           turn_ms INTEGER NOT NULL, deadline INTEGER NOT NULL, wake_at INTEGER NOT NULL,
-          wake_claimed INTEGER NOT NULL DEFAULT 0, read_through INTEGER,
-          high_water INTEGER NOT NULL DEFAULT 0,
-          cycle_start INTEGER NOT NULL DEFAULT 0, reason TEXT,
-          created_at INTEGER NOT NULL
+          wake_claimed INTEGER NOT NULL DEFAULT 0, wake_attempts INTEGER NOT NULL DEFAULT 0,
+          wake_lease_until INTEGER NOT NULL DEFAULT 0, wake_offer TEXT, read_through INTEGER,
+          high_water INTEGER NOT NULL DEFAULT 0, cycle_start INTEGER NOT NULL DEFAULT 0,
+          reason TEXT, created_at INTEGER NOT NULL, blocked_sessions TEXT, paused_from TEXT,
+          start_digest TEXT, start_location TEXT, start_limit INTEGER NOT NULL DEFAULT 0,
+          start_error TEXT, host_spectates INTEGER NOT NULL DEFAULT 0,
+          steer_until INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE member (
           room_id TEXT NOT NULL REFERENCES room(id),
           session_id TEXT NOT NULL, position INTEGER NOT NULL, name TEXT NOT NULL, agent TEXT,
           auto INTEGER NOT NULL, busy_until INTEGER NOT NULL DEFAULT 0,
           cursor INTEGER NOT NULL DEFAULT 0, live INTEGER NOT NULL DEFAULT 1,
+          needs_creation INTEGER NOT NULL DEFAULT 0, ignored_revision INTEGER,
+          steer_since INTEGER NOT NULL DEFAULT 0, steer_delivered INTEGER NOT NULL DEFAULT 0,
+          round_since INTEGER NOT NULL DEFAULT 0, interrupted_since INTEGER NOT NULL DEFAULT 0,
+          interrupted_execution INTEGER NOT NULL DEFAULT 0,
+          last_execution INTEGER NOT NULL DEFAULT 0, steer_attempt INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY (room_id, position), UNIQUE (room_id, session_id), UNIQUE (room_id, name)
         );
         CREATE UNIQUE INDEX member_active_session ON member(session_id) WHERE live = 1;
+        CREATE INDEX member_session_history ON member(session_id, live);
         CREATE INDEX room_phase ON room(phase);
         CREATE TABLE event (
           room_id TEXT NOT NULL REFERENCES room(id), seq INTEGER NOT NULL,
@@ -137,30 +153,6 @@ class Bus {
         );
         CREATE INDEX event_discussion ON event(room_id, seq) WHERE kind IN ('topic','speech');
         CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-        CREATE TABLE invitation (
-          id TEXT PRIMARY KEY,
-          from_session TEXT NOT NULL,
-          from_name TEXT NOT NULL,
-          to_session TEXT NOT NULL,
-          topic TEXT NOT NULL,
-          created_at INTEGER NOT NULL,
-          state TEXT NOT NULL DEFAULT 'pending'
-        );
-        CREATE INDEX invitation_pending ON invitation(state, to_session);
-      `);
-      if (schema < 2) this.db.exec(`
-        ALTER TABLE room ADD COLUMN wake_attempts INTEGER NOT NULL DEFAULT 0;
-        ALTER TABLE room ADD COLUMN wake_lease_until INTEGER NOT NULL DEFAULT 0;
-        CREATE INDEX member_session_history ON member(session_id, live);
-        PRAGMA user_version=2;
-      `);
-      if (schema < 3) this.db.exec(`
-        ALTER TABLE room ADD COLUMN wake_offer TEXT;
-        PRAGMA user_version=3;
-      `);
-      if (schema < 4) this.db.exec(`
-        ALTER TABLE room ADD COLUMN blocked_sessions TEXT;
-        ALTER TABLE room ADD COLUMN paused_from TEXT;
         CREATE TABLE turn_commit (
           room_id TEXT NOT NULL REFERENCES room(id),
           turn INTEGER NOT NULL,
@@ -170,120 +162,20 @@ class Bus {
           PRIMARY KEY (room_id, turn),
           FOREIGN KEY (room_id,event_seq) REFERENCES event(room_id,seq)
         );
-        PRAGMA user_version=4;
-      `);
-      if (schema < 5) this.db.exec(`
-        ALTER TABLE room ADD COLUMN start_digest TEXT;
-        ALTER TABLE room ADD COLUMN start_location TEXT;
-        ALTER TABLE room ADD COLUMN start_limit INTEGER NOT NULL DEFAULT 0;
-        ALTER TABLE room ADD COLUMN start_error TEXT;
-        ALTER TABLE member ADD COLUMN needs_creation INTEGER NOT NULL DEFAULT 0;
-        PRAGMA user_version=5;
-      `);
-      if (schema < 6) {
-        this.db.exec("ALTER TABLE member ADD COLUMN ignored_revision INTEGER");
-        const rooms = schema === 0 ? [] : this.all("SELECT id, high_water, quiet FROM room WHERE quiet>0 AND phase IN ('discussion','paused','waiting')");
-        for (const room of rooms) {
-          this.run(`UPDATE member SET ignored_revision=? WHERE room_id=? AND name IN (
-            SELECT author FROM event WHERE room_id=? AND kind='ignore_me' AND seq>? ORDER BY seq DESC LIMIT ?
-          )`, room.high_water, room.id, room.id, room.high_water, room.quiet);
-        }
-        this.db.exec("PRAGMA user_version=6");
-      }
-      if (schema < 7) {
-        this.db.exec("ALTER TABLE room ADD COLUMN host_spectates INTEGER NOT NULL DEFAULT 0");
-        this.db.exec("PRAGMA user_version=7");
-      }
-      if (schema < 8) {
-        this.db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-        this.db.exec("PRAGMA user_version=8");
-      }
-      if (schema < 9) {
-        this.db.exec(`CREATE TABLE IF NOT EXISTS invitation (
+        CREATE TABLE invitation (
           id TEXT PRIMARY KEY,
           from_session TEXT NOT NULL,
           from_name TEXT NOT NULL,
           to_session TEXT NOT NULL,
           topic TEXT NOT NULL,
           created_at INTEGER NOT NULL,
-          state TEXT NOT NULL DEFAULT 'pending'
-        )`);
-        this.db.exec("CREATE INDEX IF NOT EXISTS invitation_pending ON invitation(to_session, state)");
-        this.db.exec("PRAGMA user_version=9");
-      }
-      if (schema < 10) {
-        // Old delivering states carry no lease token; any deliverer from the
-        // previous version is gone, so return them to pending for a fresh claim.
-        this.db.exec(`UPDATE invitation SET state='pending' WHERE state LIKE 'delivering%'`);
-        this.db.exec("PRAGMA user_version=10");
-      }      if (schema < 11) {
-        // The state-first order serves the periodic pending sweep; the
-        // per-recipient query keeps using it through its state prefix.
-        this.db.exec("DROP INDEX IF EXISTS invitation_pending");
-        this.db.exec("CREATE INDEX invitation_pending ON invitation(state, to_session)");
-        this.db.exec("PRAGMA user_version=11");
-      }
-      if (schema < 12) {
-        this.db.exec("ALTER TABLE invitation ADD COLUMN revision INTEGER NOT NULL DEFAULT 1");
-        this.db.exec("ALTER TABLE invitation ADD COLUMN delivered_at INTEGER");
-        // Legacy delivered notes keep a NULL delivery time: dating them by
-        // creation would let the dated prune sweep delete notes that were only
-        // delivered today. They stay for the undated sweep instead.
-        this.db.exec("PRAGMA user_version=12");
-      }
-      if (schema < 13) {
-        // The summary turn is retired: rooms parked mid-summary keep their log
-        // and reopen as a sleeping room. Rooms paused from a summary are parked
-        // the same way — resuming into a summary phase has no scheduler left.
-        this.db.exec(`UPDATE room SET phase='sleeping', reason='all_ignored',
-          position=0, wake_claimed=0, wake_attempts=0, wake_lease_until=0,
-          read_through=NULL, wake_offer=NULL, blocked_sessions=NULL, paused_from=NULL
-          WHERE phase='summary' OR paused_from LIKE '%"phase":"summary"%'`);
-        this.db.exec("PRAGMA user_version=13");
-      }
-      if (schema < 14) {
-        // The busy-holder steer window: per member, which execution was
-        // notified (steer_since) and whether the host confirmed the delivery;
-        // per room, when the current window closes (steer_until). All survive a
-        // plugin restart, so the same busy work is never steered twice, while
-        // a notice that never reached the host is resent.
-        this.db.exec("ALTER TABLE member ADD COLUMN steer_since INTEGER NOT NULL DEFAULT 0");
-        this.db.exec("ALTER TABLE member ADD COLUMN steer_delivered INTEGER NOT NULL DEFAULT 0");
-        this.db.exec("ALTER TABLE room ADD COLUMN steer_until INTEGER NOT NULL DEFAULT 0");
-        this.db.exec("PRAGMA user_version=14");
-      }
-      if (schema < 15) {
-        // An earlier v14 draft stored the steer memory on the room instead of
-        // per member. Databases migrated by that draft carry the old column and
-        // miss the new ones: repair both shapes idempotently.
-        const roomCols = this.all("PRAGMA table_info(room)").map((column) => column.name);
-        const memberCols = this.all("PRAGMA table_info(member)").map((column) => column.name);
-        if (!memberCols.includes("steer_since")) {
-          this.db.exec("ALTER TABLE member ADD COLUMN steer_since INTEGER NOT NULL DEFAULT 0");
-        }
-        if (!memberCols.includes("steer_delivered")) {
-          this.db.exec("ALTER TABLE member ADD COLUMN steer_delivered INTEGER NOT NULL DEFAULT 0");
-        }
-        if (!roomCols.includes("steer_until")) {
-          this.db.exec("ALTER TABLE room ADD COLUMN steer_until INTEGER NOT NULL DEFAULT 0");
-        }
-        if (roomCols.includes("steer_since")) {
-          // Transient window state: dropping it is safe, the next busy spell
-          // simply gets a fresh steer.
-          this.db.exec("ALTER TABLE room DROP COLUMN steer_since");
-        }
-        this.db.exec("PRAGMA user_version=15");
-      }
-      if (schema < 16) {
-        // The user's explicit stop is remembered per member across restarts:
-        // a session the user interrupted is never woken by rotation, resend or
-        // a released wait until a new execution starts for it.
-        const memberCols = this.all("PRAGMA table_info(member)").map((column) => column.name);
-        if (!memberCols.includes("interrupted_since")) {
-          this.db.exec("ALTER TABLE member ADD COLUMN interrupted_since INTEGER NOT NULL DEFAULT 0");
-        }
-        this.db.exec("PRAGMA user_version=16");
-      }
+          state TEXT NOT NULL DEFAULT 'pending',
+          revision INTEGER NOT NULL DEFAULT 1,
+          delivered_at INTEGER
+        );
+        CREATE INDEX invitation_pending ON invitation(state, to_session);
+        PRAGMA user_version=${schemaVersion};
+      `);
       if (schema < 17) {
         // The execution the current round belongs to, remembered per member and
         // kept across reads: a failure event only ends the round when it names
