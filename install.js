@@ -75,42 +75,55 @@ function install(project) {
     }
   }
   console.log(`MyBuddies installed for ${project}. Reload OpenCode to activate it.`);
-  // Sweep stale release directories. Two guards keep a concurrent installer
-  // from ever unlinking a release someone else just published:
-  // - the release the entry currently points at is always kept (a concurrent
-  //   installer may have finished its rename first);
-  // - only directories untouched for a week are swept, so the read-then-delete
-  //   race cannot hit a freshly staged release.
-  // A running old process has already imported everything it needs from its
-  // release (the entry only imports index/runtime/store at load time);
-  // files still locked on Windows are simply retried on the next install.
-  let pinned = id;
-  try {
-    const match = /mybuddies-releases\/([a-f0-9]{24})\//u.exec(readFileSync(entry, "utf8"));
-    if (match) pinned = match[1];
-  } catch {
-    // The entry is mid-rename; keep the conservative default.
-  }
-  const cutoff = Date.now() - 7 * 86400_000;
-  for (const candidate of readdirSync(releases)) {
-    if (candidate === id || candidate === pinned || candidate.startsWith(".stage-")) continue;
-    const stats = statSync(join(releases, candidate), { throwIfNoEntry: false });
-    if (!stats || stats.mtimeMs > cutoff) continue;
-    try {
-      rmSync(join(releases, candidate), { recursive: true, force: true });
-    } catch {
-      // Locked by a live process: leave it for the next install.
-    }
-  }
 }
 
-const [directory, ...unexpected] = process.argv.slice(2);
-if (unexpected.length || directory === "--help" || directory === "-h") {
-  console.log("Usage: node /path/to/opencode-mybuddies/install.js [project-directory]");
+// Explicit release cleanup: only directories the installer can positively
+// identify as managed versions (24-hex release ids containing src/index.js),
+// untouched for a week, and not the one the entry currently points at. It is
+// never run automatically — a concurrent installer switching to a reused
+// cached version would otherwise race a sweep into unlinking it.
+function pruneReleases(project) {
+  const opencode = join(project, ".opencode");
+  const entry = join(opencode, "plugins", "mybuddies.js");
+  const releases = join(opencode, "mybuddies-releases");
+  if (!existsSync(releases)) {
+    console.log("No MyBuddies releases to prune.");
+    return;
+  }
+  let pinned = null;
+  try {
+    const match = /mybuddies-releases\/([a-f0-9]{24})\//u.exec(readFileSync(entry, "utf8"));
+    pinned = match?.[1] ?? null;
+  } catch {
+    // Keep everything when the entry is unreadable.
+  }
+  const cutoff = Date.now() - 7 * 86400_000;
+  let pruned = 0;
+  for (const candidate of readdirSync(releases)) {
+    if (!/^[a-f0-9]{24}$/u.test(candidate) || candidate === pinned) continue;
+    const directory = join(releases, candidate);
+    if (!existsSync(join(directory, "src", "index.js"))) continue;
+    const stats = statSync(directory, { throwIfNoEntry: false });
+    if (!stats || stats.mtimeMs > cutoff) continue;
+    try {
+      rmSync(directory, { recursive: true, force: true });
+      pruned += 1;
+    } catch {
+      // Locked by a live process: leave it for the next run.
+    }
+  }
+  console.log(`MyBuddies pruned ${pruned} stale release(s) for ${project}.`);
+}
+
+const [directory, flag, ...unexpected] = process.argv.slice(2);
+const prune = flag === "--prune-releases";
+if ((flag !== undefined && flag !== "--prune-releases") || unexpected.length || directory === "--help" || directory === "-h") {
+  console.log("Usage: node /path/to/opencode-mybuddies/install.js [project-directory] [--prune-releases]");
   process.exitCode = unexpected.length ? 1 : 0;
 } else {
   try {
-    install(resolve(directory ?? "."));
+    if (prune) pruneReleases(resolve(directory ?? "."));
+    else install(resolve(directory ?? "."));
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

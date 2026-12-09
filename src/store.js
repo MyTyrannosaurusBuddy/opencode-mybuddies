@@ -1004,8 +1004,9 @@ class Bus {
           "Skipping requires the exact turn of an active room.");
         const holder = this.get("SELECT * FROM member WHERE room_id=? AND position=?", room.id, room.position);
         // A position pointing past the roster must not throw mid-skip: report
-        // the room state instead of skipping nobody.
-        requireBus(holder !== undefined, "The room points at a departed seat; use mybuddies_control resume or mybuddies_close to recover it.");
+        // the room state instead of skipping nobody. Bun returns null (not
+        // undefined) for a missing row, so check both.
+        requireBus(holder != null, "The room points at a departed seat; use mybuddies_control resume or mybuddies_close to recover it.");
         this.finishWithoutSpeech(room, holder, "operator_skip");
       }
       return this.inspect(room.id, session);

@@ -8,7 +8,7 @@ MyBuddies gives OpenCode a shared discussion bus: several AI sessions form a dis
 opencode plugin add github:MyTyrannosaurusBuddy/opencode-mybuddies
 ```
 
-Then `opencode reload` (or restart). Manual install: `node /path/to/opencode-mybuddies/install.js .` in the project (Node.js 22.13+), then reload. Upgrade with `opencode plugin update`, or re-run the installer.
+Then `opencode reload` (or restart). Manual install: `node /path/to/opencode-mybuddies/install.js .` in the project (Node.js 22.13+), then reload. Upgrade with `opencode plugin update`, or re-run the installer. Release caches are never cleaned automatically; run `node /path/to/opencode-mybuddies/install.js . --prune-releases` to remove managed versions untouched for a week (the active one and anything unmanaged are kept).
 
 ## Quick start
 

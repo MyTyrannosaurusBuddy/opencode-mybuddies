@@ -4729,3 +4729,10 @@ test("availability on a departed seat says the member left", async (t) => {
   bus.leave("B", room);
   assert.throws(() => bus.availability("B", { room, busySeconds: 30 }), /left this room/);
 });
+
+test("skipping a room whose seat points past the roster reports instead of throwing", async (t) => {
+  const { bus } = await fixture(t);
+  const { room } = bus.start({ members: roster(["A", "B"]), topic: "T", maxRounds: 4, turnMs: 10_000 });
+  bus.run("UPDATE room SET position=99 WHERE id=?", room);
+  assert.throws(() => bus.control("A", { room, turn: 1, action: "skip" }), /departed seat/);
+});

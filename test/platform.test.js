@@ -203,20 +203,28 @@ test("doctor flags a pre-1.0 database as unsupported", async (t) => {
   assert.equal(report.ok, false);
 });
 
-test("install sweeps stale release directories", async (t) => {
+test("--prune-releases removes only managed stale versions", async (t) => {
   const project = join(await sandbox(t), "清理 项目");
   await mkdir(project, { recursive: true });
   await run(process.execPath, [install, project]);
   const releases = join(project, ".opencode", "mybuddies-releases");
-  await mkdir(join(releases, "aaaa00000000000000000000"), { recursive: true });
-  await writeFile(join(releases, "aaaa00000000000000000000", "index.js"), "old");
+  const entry = join(project, ".opencode", "plugins", "mybuddies.js");
+  const pinned = (await readFile(entry, "utf8")).match(/mybuddies-releases\/([a-f0-9]{24})\//u)[1];
+  const stale = "a".repeat(24);
+  await mkdir(join(releases, stale, "src"), { recursive: true });
+  await writeFile(join(releases, stale, "src", "index.js"), "old");
   const weekAgo = new Date(Date.now() - 8 * 86400_000);
-  await utimes(join(releases, "aaaa00000000000000000000"), weekAgo, weekAgo);
-  await mkdir(join(releases, ".stage-999"), { recursive: true });
-  await run(process.execPath, [install, project]);
-  const names = (await readdir(releases)).filter((name) => !name.startsWith(".stage-"));
-  assert.equal(names.length, 1);
-  assert.match(names[0], /^[a-f0-9]{24}$/u);
+  await utimes(join(releases, stale), weekAgo, weekAgo);
+  // An unmanaged manual backup must survive the prune.
+  const backup = join(releases, "manual-backup");
+  await mkdir(join(backup, "src"), { recursive: true });
+  await writeFile(join(backup, "src", "index.js"), "precious");
+  await utimes(backup, weekAgo, weekAgo);
+  await run(process.execPath, [install, project, "--prune-releases"]);
+  const names = await readdir(releases);
+  assert.ok(names.includes(pinned), names.join(","));
+  assert.ok(!names.includes(stale), names.join(","));
+  assert.ok(names.includes("manual-backup"), names.join(","));
 });
 
 test("concurrent installs of different versions never unlink the entry target", async (t) => {
@@ -242,6 +250,40 @@ test("concurrent installs of different versions never unlink the entry target", 
     const target = source.match(/mybuddies-releases\/([a-f0-9]{24})\/src\/index\.js/u)[1];
     const release = join(project, ".opencode", "mybuddies-releases", target);
     assert.ok(existsSync(release), `round ${round}: entry target missing: ${target}`);
+    // The entry must actually load, not just exist on disk.
+    const loaded = await import(pathToFileURL(join(project, ".opencode", "mybuddies-releases", target, "src", "index.js")).href);
+    assert.ok(["opencode-mybuddies", "scratch-version"].includes(loaded.default.id), loaded.default.id);
+  }
+});
+
+test("a concurrent switch to an aged cached version still loads", async (t) => {
+  const project = join(await sandbox(t), "旧缓存 并发");
+  await mkdir(project, { recursive: true });
+  await run(process.execPath, [install, project]);
+  // Age every cached release beyond the prune threshold, then race installs
+  // of both versions against each other.
+  const releases = join(project, ".opencode", "mybuddies-releases");
+  const scratch = join(await sandbox(t), "scratch");
+  await mkdir(join(scratch, "src"), { recursive: true });
+  for (const file of ["install.js", "src/index.js", "src/runtime.js", "src/store.js", "package.json"]) {
+    await cp(join(dirname(install), file), join(scratch, file));
+  }
+  const scratchInstall = join(scratch, "install.js");
+  await writeFile(join(scratch, "src", "index.js"), "export default { id: 'scratch-version' };\n");
+  const weekAgo = new Date(Date.now() - 8 * 86400_000);
+  for (const name of await readdir(releases)) {
+    await utimes(join(releases, name), weekAgo, weekAgo);
+  }
+  const entry = join(project, ".opencode", "plugins", "mybuddies.js");
+  for (let round = 0; round < 5; round++) {
+    await Promise.all([
+      run(process.execPath, [install, project]),
+      run(process.execPath, [scratchInstall, project]),
+    ]);
+    const source = await readFile(entry, "utf8");
+    const target = source.match(/mybuddies-releases\/([a-f0-9]{24})\/src\/index\.js/u)[1];
+    const loaded = await import(pathToFileURL(join(releases, target, "src", "index.js")).href);
+    assert.ok(["opencode-mybuddies", "scratch-version"].includes(loaded.default.id), loaded.default.id);
   }
 });
 
