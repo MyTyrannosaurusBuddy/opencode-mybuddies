@@ -75,12 +75,27 @@ function install(project) {
     }
   }
   console.log(`MyBuddies installed for ${project}. Reload OpenCode to activate it.`);
-  // Sweep stale release directories. A running old process has already
-  // imported everything it needs from its release (the entry only imports
-  // index/runtime/store at load time), so removing other versions is safe;
+  // Sweep stale release directories. Two guards keep a concurrent installer
+  // from ever unlinking a release someone else just published:
+  // - the release the entry currently points at is always kept (a concurrent
+  //   installer may have finished its rename first);
+  // - only directories untouched for a week are swept, so the read-then-delete
+  //   race cannot hit a freshly staged release.
+  // A running old process has already imported everything it needs from its
+  // release (the entry only imports index/runtime/store at load time);
   // files still locked on Windows are simply retried on the next install.
+  let pinned = id;
+  try {
+    const match = /mybuddies-releases\/([a-f0-9]{24})\//u.exec(readFileSync(entry, "utf8"));
+    if (match) pinned = match[1];
+  } catch {
+    // The entry is mid-rename; keep the conservative default.
+  }
+  const cutoff = Date.now() - 7 * 86400_000;
   for (const candidate of readdirSync(releases)) {
-    if (candidate === id || candidate.startsWith(".stage-")) continue;
+    if (candidate === id || candidate === pinned || candidate.startsWith(".stage-")) continue;
+    const stats = statSync(join(releases, candidate), { throwIfNoEntry: false });
+    if (!stats || stats.mtimeMs > cutoff) continue;
     try {
       rmSync(join(releases, candidate), { recursive: true, force: true });
     } catch {

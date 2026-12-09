@@ -104,7 +104,8 @@ class Bus {
       const schema = this.get("PRAGMA user_version").user_version;
       // Management commands on a pre-1.0 database get the same verdict as a
       // live open: "run migrate" would be a dead end, since migrate refuses
-      // the pre-release schema too.
+      // the pre-release schema too. A newer schema is a dead end as well.
+      requireBus(schema <= schemaVersion, "This bus was created by a newer MyBuddies version.");
       requireBus(schema >= 16,
         `The database uses schema v${schema}, which predates MyBuddies 1.0.0 and can no longer be upgraded in place. ` +
         "Archive it with a pre-1.0 plugin build, or point MyBuddies at a fresh state directory.");
@@ -460,7 +461,7 @@ class Bus {
     // to "nobody holds it" instead of throwing on an undefined seat.
     const yours = active && roster[room.position] !== undefined
       && session === roster[room.position].session_id;
-    const holder = roster[room.position]?.name;
+    const holder = roster[room.position]?.name ?? "an empty seat";
     let guidance = null;
     if (room.phase === "discussion") {
       guidance = yours
@@ -1002,6 +1003,9 @@ class Bus {
         requireBus(action === "skip" && turn !== undefined && activePhase(room.phase),
           "Skipping requires the exact turn of an active room.");
         const holder = this.get("SELECT * FROM member WHERE room_id=? AND position=?", room.id, room.position);
+        // A position pointing past the roster must not throw mid-skip: report
+        // the room state instead of skipping nobody.
+        requireBus(holder !== undefined, "The room points at a departed seat; use mybuddies_control resume or mybuddies_close to recover it.");
         this.finishWithoutSpeech(room, holder, "operator_skip");
       }
       return this.inspect(room.id, session);

@@ -11,10 +11,12 @@ function examine(database) {
   const foreignKeyViolations = database.prepare("PRAGMA foreign_key_check").all().length;
   // Only released schemas (16+) count as supported: the plugin refuses to
   // upgrade anything older, and doctor must say so instead of claiming a
-  // pre-1.0 database is fine.
+  // pre-1.0 database is fine. Backups only need the file to be sound, so the
+  // integrity verdict is exposed separately from support.
   const supported = schema >= 16 && schema <= schemaVersion;
-  const ok = supported && integrity.length === 1 && integrity[0] === "ok" && foreignKeyViolations === 0;
-  return { ok, schema, supported, integrity, foreignKeyViolations };
+  const integrityOk = integrity.length === 1 && integrity[0] === "ok" && foreignKeyViolations === 0;
+  const ok = supported && integrityOk;
+  return { ok, schema, supported, integrity, foreignKeyViolations, integrityOk };
 }
 
 function openReadOnly(path) {
@@ -87,7 +89,9 @@ function backup(path, destination) {
     } finally {
       copy.close();
     }
-    if (!report.ok) throw new Error("The database snapshot did not pass verification.");
+    // A pre-1.0 database is exactly the one a user wants to back up before
+    // archiving it: verify the copy's soundness, not its schema support.
+    if (!report.integrityOk) throw new Error("The database snapshot did not pass verification.");
     chmodSync(snapshot, 0o600);
     // Linking from the same directory publishes a complete snapshot and never overwrites a racing destination.
     linkSync(snapshot, target);

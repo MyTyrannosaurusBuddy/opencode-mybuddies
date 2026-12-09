@@ -51,11 +51,17 @@ export const tools = {
     input: schema({}),
     execute: async (runtime, _args, session) => {
       const { sessions } = await runtime.host.list(session);
-      const annotated = await Promise.all(sessions.map(async ({ id, title }) => {
-        const settled = await runtime.host.state(id).catch(() => ({ state: "unknown" }));
-        const state = typeof settled === "string" ? settled : (settled?.state ?? "unknown");
-        return { id, title, state };
-      }));
+      // Probe the busy/idle annotation in bounded concurrency instead of
+      // firing one request per session at once.
+      const annotated = [];
+      for (let offset = 0; offset < sessions.length; offset += 8) {
+        const batch = await Promise.all(sessions.slice(offset, offset + 8).map(async ({ id, title }) => {
+          const settled = await runtime.host.state(id).catch(() => ({ state: "unknown" }));
+          const state = typeof settled === "string" ? settled : (settled?.state ?? "unknown");
+          return { id, title, state };
+        }));
+        annotated.push(...batch);
+      }
       return { sessions: annotated };
     },
   },

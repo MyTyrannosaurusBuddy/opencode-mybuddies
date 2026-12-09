@@ -155,16 +155,17 @@ function v2Host(ctx) {
       }
     },
     async list(self) {
-      // Walk every page so more than one screen of sessions is listed.
+      // Walk the pages with the SDK's cursor shape (page.cursor.next), capped
+      // at 200 sessions so the per-session probes below stay bounded.
       const entries = [];
       let next;
       do {
         const page = await session.list({
-          directory: location.directory, limit: 100, archived: false, ...(next ? { next } : {}),
+          directory: location.directory, limit: 100, archived: false, ...(next ? { cursor: next } : {}),
         }, apiOptions());
         entries.push(...page.data);
-        next = page.nextToken ?? page.next ?? null;
-      } while (next && entries.length < 1000);
+        next = page.cursor?.next ?? null;
+      } while (next && entries.length < 200);
       return { sessions: entries.filter((item) => item.id !== self).map(({ id, title }) => ({ id, title })) };
     },
     async validateAgents(ids) {

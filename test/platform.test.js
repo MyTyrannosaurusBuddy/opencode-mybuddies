@@ -1,7 +1,8 @@
 import { strict as assert } from "node:assert";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -175,22 +176,26 @@ test("stray flags are rejected instead of silently ignored", async (t) => {
 });
 
 test("doctor flags a pre-1.0 database as unsupported", async (t) => {
-  const project = join(await sandbox(t), "doctor 旧库");
+  const sandboxDir = await sandbox(t);
+  const project = join(sandboxDir, "doctor 旧库");
   await mkdir(project, { recursive: true });
   await run(process.execPath, [install, project]);
-  const store = fileURLToPath(new URL("../src/store.js", import.meta.url));
-  const { databasePath } = await import(pathToFileURL(store).href);
-  const path = databasePath(projectDirectory(undefined, project));
+  // Isolate the state directory so the fixture never touches the real one.
+  const stateDir = join(sandboxDir, "state");
+  const key = process.platform === "win32"
+    ? projectDirectory(undefined, project).toLowerCase()
+    : projectDirectory(undefined, project);
+  const isolated = join(stateDir, createHash("sha256").update(key).digest("hex"), "bus.sqlite");
   // Build a current database, then pin it to the pre-release schema 15.
-  const bus = await openBus(path, { project });
-  const { room } = bus.start({ members: [{ session: "A", name: "A", auto: true, agent: null }, { session: "B", name: "B", auto: true, agent: null }], topic: "T", maxRounds: 4, turnMs: 10_000 });
+  const bus = await openBus(isolated, { project });
+  bus.start({ members: [{ session: "A", name: "A", auto: true, agent: null }, { session: "B", name: "B", auto: true, agent: null }], topic: "T", maxRounds: 4, turnMs: 10_000 });
   bus.close();
   const { DatabaseSync } = await import("node:sqlite");
-  const legacy = new DatabaseSync(path);
+  const legacy = new DatabaseSync(isolated);
   legacy.exec("ALTER TABLE member DROP COLUMN round_since; ALTER TABLE member DROP COLUMN steer_attempt; ALTER TABLE member DROP COLUMN last_execution; ALTER TABLE member DROP COLUMN interrupted_execution; PRAGMA user_version=15;");
   legacy.close();
   const result = await new Promise((resolve) => {
-    execFile(process.execPath, [inspect, "--project", project, "doctor"], { env: { ...process.env, MYBUDDIES_STATE_DIR: process.env.MYBUDDIES_STATE_DIR } }, (error, stdout) => resolve({ error, stdout }));
+    execFile(process.execPath, [inspect, "--project", project, "doctor"], { env: { ...process.env, MYBUDDIES_STATE_DIR: stateDir } }, (error, stdout) => resolve({ error, stdout }));
   });
   const report = JSON.parse(result.stdout);
   assert.equal(report.schema, 15);
@@ -205,9 +210,61 @@ test("install sweeps stale release directories", async (t) => {
   const releases = join(project, ".opencode", "mybuddies-releases");
   await mkdir(join(releases, "aaaa00000000000000000000"), { recursive: true });
   await writeFile(join(releases, "aaaa00000000000000000000", "index.js"), "old");
+  const weekAgo = new Date(Date.now() - 8 * 86400_000);
+  await utimes(join(releases, "aaaa00000000000000000000"), weekAgo, weekAgo);
   await mkdir(join(releases, ".stage-999"), { recursive: true });
   await run(process.execPath, [install, project]);
   const names = (await readdir(releases)).filter((name) => !name.startsWith(".stage-"));
   assert.equal(names.length, 1);
   assert.match(names[0], /^[a-f0-9]{24}$/u);
+});
+
+test("concurrent installs of different versions never unlink the entry target", async (t) => {
+  const project = join(await sandbox(t), "并发 版本");
+  await mkdir(project, { recursive: true });
+  await run(process.execPath, [install, project]);
+  // A second installer with different contents (hence a different release id)
+  // runs from a scratch copy of the plugin, exactly like a real hot upgrade.
+  const scratch = join(await sandbox(t), "scratch");
+  await mkdir(join(scratch, "src"), { recursive: true });
+  for (const file of ["install.js", "src/index.js", "src/runtime.js", "src/store.js", "package.json"]) {
+    await cp(join(dirname(install), file), join(scratch, file));
+  }
+  const scratchInstall = join(scratch, "install.js");
+  await writeFile(join(scratch, "src", "index.js"), "export default { id: 'scratch-version' };\n");
+  const entry = join(project, ".opencode", "plugins", "mybuddies.js");
+  for (let round = 0; round < 5; round++) {
+    await Promise.all([
+      run(process.execPath, [install, project]),
+      run(process.execPath, [scratchInstall, project]),
+    ]);
+    const source = await readFile(entry, "utf8");
+    const target = source.match(/mybuddies-releases\/([a-f0-9]{24})\/src\/index\.js/u)[1];
+    const release = join(project, ".opencode", "mybuddies-releases", target);
+    assert.ok(existsSync(release), `round ${round}: entry target missing: ${target}`);
+  }
+});
+
+test("backup still works on a pre-1.0 database", async (t) => {
+  const sandboxDir = await sandbox(t);
+  const project = join(sandboxDir, "backup 旧库");
+  await mkdir(project, { recursive: true });
+  await run(process.execPath, [install, project]);
+  const stateDir = join(sandboxDir, "state");
+  const key = process.platform === "win32"
+    ? projectDirectory(undefined, project).toLowerCase()
+    : projectDirectory(undefined, project);
+  const path = join(stateDir, createHash("sha256").update(key).digest("hex"), "bus.sqlite");
+  const bus = await openBus(path, { project });
+  bus.start({ members: [{ session: "A", name: "A", auto: true, agent: null }, { session: "B", name: "B", auto: true, agent: null }], topic: "T", maxRounds: 4, turnMs: 10_000 });
+  bus.close();
+  const { DatabaseSync } = await import("node:sqlite");
+  const legacy = new DatabaseSync(path);
+  legacy.exec("ALTER TABLE member DROP COLUMN round_since; ALTER TABLE member DROP COLUMN steer_attempt; ALTER TABLE member DROP COLUMN last_execution; ALTER TABLE member DROP COLUMN interrupted_execution; PRAGMA user_version=15;");
+  legacy.close();
+  const destination = join(sandboxDir, "archive.sqlite");
+  const { stdout } = await run(process.execPath, [inspect, "--project", project, "backup", destination], {
+    env: { ...process.env, MYBUDDIES_STATE_DIR: stateDir },
+  });
+  assert.equal(JSON.parse(stdout).ok, true);
 });
