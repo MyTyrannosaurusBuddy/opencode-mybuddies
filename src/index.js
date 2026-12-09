@@ -26,7 +26,13 @@ function isNotFound(error) {
 }
 
 function matchesProject(location, projectID, sessionDirectory) {
-  if (projectID !== undefined && projectID !== location.project.id) return false;
+  if (projectID !== undefined && projectID !== location.project.id) {
+    // OpenCode occasionally registers duplicate project records for the same
+    // directory (git init/moves rebuild the record). Two ids can share one
+    // canonical directory: judge by the directory before declaring the
+    // session unavailable, otherwise every token round would skip it.
+    return projectDirectory(undefined, sessionDirectory) === projectDirectory(undefined, location.directory);
+  }
   if (location.project.canonical !== parse(location.project.canonical).root) {
     return projectID === location.project.id;
   }

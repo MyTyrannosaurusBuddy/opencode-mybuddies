@@ -576,6 +576,28 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
         arm(bus.now());
         return;
       }
+      // A session outside this project blocks the wait only during its grace
+      // period; past it, it leaves automatically instead of deadlocking the
+      // room. Reaching the project again resets the timer.
+      if (!stopped && (state === "unavailable" || state === "archived")) {
+        if (bus.unavailableExpired(member.session_id)) {
+          try {
+            const record = bus.membership(member.session_id);
+            const result = bus.leave(member.session_id, task.id);
+            if (result.departed && result.undermanned && result.phase !== "closed") {
+              const remaining = bus.members(record.room_id).filter((entry) => entry.live === 1);
+              void announceDeparture(record.name, record.room_id, remaining);
+            }
+          } catch (error) {
+            log("MyBuddies unavailable-seat departure:", error);
+          }
+          arm(bus.now());
+        }
+        return;
+      }
+      if (!stopped && state === "idle") {
+        bus.clearUnavailable(member.session_id);
+      }
       // Only a truly idle member releases the wait: unavailable, archived and
       // user-interrupted members keep blocking at the low probe rate instead of
       // spinning or waking a session the user just stopped. The snapshot's

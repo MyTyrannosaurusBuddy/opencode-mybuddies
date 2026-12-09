@@ -8,7 +8,7 @@ export const limits = { members: 8, topic: 4000, speech: 6000, page: 3 };
 // users or models choosing a budget. This just stops an endless loop burning
 // tokens if nobody ever converges.
 export const maxRoundsFuse = 1000;
-export const schemaVersion = 20;
+export const schemaVersion = 21;
 const inspectedKinds = "'topic','speech'";
 const wakeLeaseMs = 8_000;
 const speakerGraceMs = 1_200;
@@ -23,6 +23,10 @@ const longThoughtCapMs = 30 * 60_000;
 // A busy holder gets this long to pick the token up (via mybuddies_read) from
 // within its running work before the turn is skipped as busy.
 export const busySteerWindowMs = 180_000;
+// A member whose session no longer belongs to this project blocks the wait
+// only for this grace period: after it, the member leaves automatically so a
+// room can never deadlock on a session that cannot be reached.
+export const unavailableGraceMs = 10 * 60_000;
 // A failed steer delivery is retried inside its window under a short backoff.
 export const steerRetryMs = 5_000;
 const wakeDeltaBytes = 4_096;
@@ -149,6 +153,7 @@ class Bus {
           round_since INTEGER NOT NULL DEFAULT 0, interrupted_since INTEGER NOT NULL DEFAULT 0,
           interrupted_execution INTEGER NOT NULL DEFAULT 0,
           last_execution INTEGER NOT NULL DEFAULT 0, steer_attempt INTEGER NOT NULL DEFAULT 0,
+          unavailable_since INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY (room_id, position), UNIQUE (room_id, session_id), UNIQUE (room_id, name)
         );
         CREATE UNIQUE INDEX member_active_session ON member(session_id) WHERE live = 1;
@@ -239,6 +244,17 @@ class Bus {
           this.db.exec("ALTER TABLE member ADD COLUMN interrupted_execution INTEGER NOT NULL DEFAULT 0");
         }
         this.db.exec("PRAGMA user_version=20");
+      }
+      if (schema < 21) {
+        // When a session leaves this project (moved, archived), the grace
+        // timer remembers when the absence started: the wait releases it
+        // automatically once the grace period passes, so an unavailable
+        // member can never deadlock a room.
+        const memberCols = this.all("PRAGMA table_info(member)").map((column) => column.name);
+        if (!memberCols.includes("unavailable_since")) {
+          this.db.exec("ALTER TABLE member ADD COLUMN unavailable_since INTEGER NOT NULL DEFAULT 0");
+        }
+        this.db.exec("PRAGMA user_version=21");
       }
   }
 
@@ -1322,6 +1338,13 @@ class Bus {
       // nothing this tick, whatever the state says — a lagging idle snapshot
       // can neither settle an open steer window nor hand the token on.
       if (snapshotSince !== undefined && snapshotSince < member.last_execution) return null;
+      // A session that left the project and came back resets its absence
+      // timer: only a fresh absence may count toward the automatic departure.
+      if (member.unavailable_since > 0
+        && (state === "idle" || state === "busy")) {
+        this.run("UPDATE member SET unavailable_since=0 WHERE room_id=? AND position=?",
+          room.id, member.position);
+      }
       if (room.phase === "discussion" && member.ignored_revision === room.high_water) {
         this.finishWithoutSpeech(room, member, "already_ignored");
         return null;
@@ -1463,6 +1486,12 @@ class Bus {
         return null;
       }
       if (state === "unavailable" || state === "deleted" || state === "archived") {
+        // Start the absence timer when the session first leaves the project;
+        // a later return resets it (see the dispatch preamble below).
+        if (member.unavailable_since === 0) {
+          this.run("UPDATE member SET unavailable_since=? WHERE room_id=? AND position=?",
+            now, room.id, member.position);
+        }
         this.finishWithoutSpeech(room, member, "unavailable");
         return null;
       }
@@ -1471,6 +1500,33 @@ class Bus {
       this.run("UPDATE room SET wake_claimed=?, wake_attempts=?, wake_lease_until=? WHERE id=?",
         retryable ? 0 : 1, attempt, retryable ? Math.min(room.deadline, now + wakeLeaseMs) : 0, id);
       return offer ? { attempt, offer } : { attempt };
+    });
+  }
+
+  // Records the absence of a session that no longer belongs to this project
+  // and reports whether it has outlasted the grace period: such a member must
+  // leave automatically so a room can never deadlock waiting for it.
+  unavailableExpired(session) {
+    return this.write(() => {
+      const member = this.get("SELECT * FROM member WHERE session_id=? AND live=1", session);
+      if (!member) return false;
+      const now = this.now();
+      if (member.unavailable_since === 0) {
+        this.run("UPDATE member SET unavailable_since=? WHERE room_id=? AND position=?",
+          now, member.room_id, member.position);
+        return false;
+      }
+      return now - member.unavailable_since >= unavailableGraceMs;
+    });
+  }
+
+  // The session is reachable again: its absence timer starts over.
+  clearUnavailable(session) {
+    return this.write(() => {
+      const member = this.get("SELECT * FROM member WHERE session_id=? AND live=1", session);
+      if (!member || member.unavailable_since === 0) return;
+      this.run("UPDATE member SET unavailable_since=0 WHERE room_id=? AND position=?",
+        member.room_id, member.position);
     });
   }
 

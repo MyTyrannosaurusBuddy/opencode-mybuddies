@@ -4693,7 +4693,7 @@ test("a v16 database upgrades to v20 and keeps its data", async (t) => {
     legacy.close();
   }
   const migrated = await fx.open();
-  assert.equal(migrated.get("PRAGMA user_version").user_version, 20);
+  assert.equal(migrated.get("PRAGMA user_version").user_version, 21);
   const columns = migrated.all("PRAGMA table_info(member)").map((column) => column.name);
   for (const column of ["round_since", "steer_attempt", "last_execution", "interrupted_execution"]) {
     assert.ok(columns.includes(column), column);
@@ -4715,4 +4715,51 @@ test("skipping a room whose seat points past the roster reports instead of throw
   const { room } = bus.start({ members: roster(["A", "B"]), topic: "T", maxRounds: 4, turnMs: 10_000 });
   bus.run("UPDATE room SET position=99 WHERE id=?", room);
   assert.throws(() => bus.control("A", { room, turn: 1, action: "skip" }), /departed seat/);
+});
+
+test("an unavailable member leaves after the grace period and frees the wait", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  // B's session is outside the project: it is skipped and the wait parks on it.
+  bus.dispatch(room, 2, "unavailable");
+  bus.dispatch(room, 3, "idle");
+  assert.equal(bus.room(room).phase, "waiting");
+  assert.deepEqual(JSON.parse(bus.room(room).blocked_sessions), ["B"]);
+  assert.ok(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u > 0);
+  // Still unavailable within the grace period: the wait stays.
+  const notified = [];
+  const runtime = createRuntime(bus, {
+    state: async () => ({ state: "unavailable" }),
+    notify: async (id, text) => { notified.push(id); },
+  });
+  fx.advance(5_000);
+  await runtime.tick();
+  assert.equal(bus.room(room).phase, "waiting");
+  assert.equal(bus.hasLiveMembership("B"), true);
+  // Past the grace period: B leaves automatically and the room moves on.
+  fx.advance(10 * 60_000);
+  await runtime.tick();
+  assert.equal(bus.hasLiveMembership("B"), false);
+  assert.ok(bus.history(room).some((entry) => entry.kind === "left" && entry.author === "B"));
+  assert.notEqual(bus.room(room).phase, "waiting");
+});
+
+test("an unavailable member returning to the project resets the grace period", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  bus.dispatch(room, 2, "unavailable");
+  bus.dispatch(room, 3, "idle");
+  assert.ok(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u > 0);
+  // B's session returns to the project: the grace timer resets, no departure.
+  const runtime = createRuntime(bus, {
+    state: async () => ({ state: "idle" }),
+  });
+  fx.advance(5_000);
+  await runtime.tick();
+  assert.equal(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u, 0);
+  assert.equal(bus.hasLiveMembership("B"), true);
 });
