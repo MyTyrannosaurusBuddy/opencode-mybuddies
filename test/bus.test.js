@@ -2422,8 +2422,8 @@ test("a pre-1.0 read-write open is refused both ways", async (t) => {
     legacy.close();
   }
   // Management mode asks for an explicit migrate; the live open refuses the
-  // pre-release schema outright with a clear message.
-  await assert.rejects(() => openBus(fx.path, { clock: () => 0, migrate: false }), /migrate/);
+  // pre-release schema outright — both get the same pre-1.0 verdict.
+  await assert.rejects(() => openBus(fx.path, { clock: () => 0, migrate: false }), /predates MyBuddies 1\.0\.0/);
   await assert.rejects(() => openBus(fx.path, { clock: () => 0 }), /predates MyBuddies 1\.0\.0/);
 });
 
@@ -4698,4 +4698,34 @@ test("a claim is void once a newer execution was recorded", async (t) => {
   fx.advance(1000);
   await runtime.tick();
   assert.deepEqual(steers, [900]);
+});
+
+test("a v16 database upgrades to v20 and keeps its data", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  speak(bus, "A", "Kept across the upgrade");
+  fx.close(bus);
+  const legacy = new DatabaseSync(fx.path);
+  try {
+    legacy.exec("ALTER TABLE member DROP COLUMN round_since;`n      ALTER TABLE member DROP COLUMN steer_attempt;`n      ALTER TABLE member DROP COLUMN last_execution;`n      ALTER TABLE member DROP COLUMN interrupted_execution;`n      PRAGMA user_version=16;".replaceAll("`n", "\n"));
+  } finally {
+    legacy.close();
+  }
+  const migrated = await fx.open();
+  assert.equal(migrated.get("PRAGMA user_version").user_version, 20);
+  const columns = migrated.all("PRAGMA table_info(member)").map((column) => column.name);
+  for (const column of ["round_since", "steer_attempt", "last_execution", "interrupted_execution"]) {
+    assert.ok(columns.includes(column), column);
+  }
+  assert.equal(migrated.history(room)[1].text, "Kept across the upgrade");
+  assert.equal(migrated.status("A").holder, "B");
+  fx.close(migrated);
+});
+
+test("availability on a departed seat says the member left", async (t) => {
+  const { bus } = await fixture(t);
+  const { room } = bus.start({ members: roster(["A", "B", "C"]), topic: "T", maxRounds: 4, turnMs: 10_000 });
+  bus.leave("B", room);
+  assert.throws(() => bus.availability("B", { room, busySeconds: 30 }), /left this room/);
 });

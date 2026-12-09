@@ -9,7 +9,10 @@ function examine(database) {
   const schema = database.prepare("PRAGMA user_version").get().user_version;
   const integrity = database.prepare("PRAGMA quick_check").all().map((row) => row.quick_check);
   const foreignKeyViolations = database.prepare("PRAGMA foreign_key_check").all().length;
-  const supported = schema > 0 && schema <= schemaVersion;
+  // Only released schemas (16+) count as supported: the plugin refuses to
+  // upgrade anything older, and doctor must say so instead of claiming a
+  // pre-1.0 database is fine.
+  const supported = schema >= 16 && schema <= schemaVersion;
   const ok = supported && integrity.length === 1 && integrity[0] === "ok" && foreignKeyViolations === 0;
   return { ok, schema, supported, integrity, foreignKeyViolations };
 }

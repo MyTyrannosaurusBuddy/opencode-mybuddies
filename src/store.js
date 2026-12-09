@@ -102,6 +102,12 @@ class Bus {
       }
     } else {
       const schema = this.get("PRAGMA user_version").user_version;
+      // Management commands on a pre-1.0 database get the same verdict as a
+      // live open: "run migrate" would be a dead end, since migrate refuses
+      // the pre-release schema too.
+      requireBus(schema >= 16,
+        `The database uses schema v${schema}, which predates MyBuddies 1.0.0 and can no longer be upgraded in place. ` +
+        "Archive it with a pre-1.0 plugin build, or point MyBuddies at a fresh state directory.");
       requireBus(schema === schemaVersion,
         `The database uses schema v${schema}, this build expects v${schemaVersion}. ` +
         "Run \"node inspect.js migrate\" to upgrade it explicitly before issuing management commands.");
@@ -118,7 +124,8 @@ class Bus {
       requireBus(schema === 0 || schema >= 16,
         `The database uses schema v${schema}, which predates MyBuddies 1.0.0 and can no longer be upgraded in place. ` +
         "Archive it with a pre-1.0 plugin build, or point MyBuddies at a fresh state directory.");
-      if (schema === 0) this.db.exec(`
+      if (schema === 0) {
+        this.db.exec(`
         CREATE TABLE room (
           id TEXT PRIMARY KEY, phase TEXT NOT NULL, turn INTEGER NOT NULL,
           position INTEGER NOT NULL, turns_left INTEGER NOT NULL, max_rounds INTEGER NOT NULL,
@@ -176,6 +183,10 @@ class Bus {
         CREATE INDEX invitation_pending ON invitation(state, to_session);
         PRAGMA user_version=${schemaVersion};
       `);
+        // The fresh DDL already carries every released column and lands on the
+        // current version: the incremental blocks below must never run for it.
+        return;
+      }
       if (schema < 17) {
         // The execution the current round belongs to, remembered per member and
         // kept across reads: a failure event only ends the round when it names
@@ -445,7 +456,10 @@ class Bus {
     const active = activePhase(room.phase);
     const blocked = room.blocked_sessions && new Set(JSON.parse(room.blocked_sessions));
     const now = this.now();
-    const yours = active && session === roster[room.position].session_id;
+    // Defensive: a position that somehow points past the roster must degrade
+    // to "nobody holds it" instead of throwing on an undefined seat.
+    const yours = active && roster[room.position] !== undefined
+      && session === roster[room.position].session_id;
     const holder = roster[room.position]?.name;
     let guidance = null;
     if (room.phase === "discussion") {
@@ -479,7 +493,7 @@ class Bus {
       room: id, phase: room.phase, turn: room.turn, reason: room.reason,
       hostSpectates: Boolean(room.host_spectates),
       guidance,
-      holder: active ? roster[room.position].name : null,
+      holder: active ? roster[room.position]?.name ?? null : null,
       yourTurn: yours,
       deadline: active ? room.deadline : null,
       ...(options.internal ? { turnsLeft: room.turns_left } : {}),
@@ -926,7 +940,7 @@ class Bus {
   availability(session, { room: id, busySeconds, reconsider }) {
     return this.write(() => {
       const member = this.membership(session, id);
-      requireBus(member.live, "This room is archived.");
+      requireBus(member.live, "You have left this room. Leave its archive alone and start a new discussion instead.");
       const room = this.room(member.room_id);
       const priorPhase = room.paused_from ? JSON.parse(room.paused_from).phase : room.phase;
       if (reconsider) {
@@ -1025,8 +1039,6 @@ class Bus {
       // Mark the seat empty first: every transition below must see the room
       // without the departing member (rotations, unanimity, blockers).
       this.run("UPDATE member SET live=0 WHERE room_id=? AND position=?", room.id, member.position);
-      // A holder leaving hands the token off before the seat changes, even past
-      // its deadline: the room must never point at a departed seat. A summarizer
       // A holder leaving hands the token off before the seat changes, even past
       // its deadline: the room must never point at a departed seat.
       if (activePhase(room.phase) && room.position === member.position) {
@@ -1179,12 +1191,22 @@ class Bus {
     // Recover claims whose delivery never finished (crash or unload): a claim
     // older than a minute is stale and returns to pending. Legacy 'delivering'
     // states from versions without a lease token are stale by definition and
-    // never match a current claim, so they are swept back as well.
-    this.run(`UPDATE invitation SET state='pending' WHERE state='delivering'
+    // never match a current claim, so they are swept back as well. The sweep
+    // only writes when something actually qualifies, so the per-tick call
+    // stays read-only in the steady state.
+    const cutoff = this.now() - 60_000;
+    const stale = this.get(`SELECT COUNT(*) AS c FROM invitation WHERE state='delivering'
       OR (state LIKE 'delivering:%' AND CAST(substr(state, 12) AS INTEGER) < ?)
       OR (state LIKE 'claimed:%:%'
         AND CAST(substr(state, 9, instr(substr(state, 9), ':') - 1) AS INTEGER) < ?)`,
-    this.now() - 60_000, this.now() - 60_000);
+    cutoff, cutoff).c;
+    if (stale > 0) {
+      this.run(`UPDATE invitation SET state='pending' WHERE state='delivering'
+        OR (state LIKE 'delivering:%' AND CAST(substr(state, 12) AS INTEGER) < ?)
+        OR (state LIKE 'claimed:%:%'
+          AND CAST(substr(state, 9, instr(substr(state, 9), ':') - 1) AS INTEGER) < ?)`,
+      cutoff, cutoff);
+    }
     return this.all(`SELECT id, from_session, from_name, to_session, topic, created_at, revision FROM invitation
       WHERE state='pending' ORDER BY created_at`);
   }
@@ -1424,11 +1446,9 @@ class Bus {
           // outcome is also spent conservatively once the window closes
           // (resending a fresh notice would risk a duplicate the host may
           // have kept), while an explicit rejection keeps the chance unused.
+          // (The still-open window never reaches this branch: the settlement
+          // block above already handles the same execution while it is open.)
           if (member.steer_since === busySince) {
-            if (room.steer_until > 0) {
-              if (member.steer_delivered !== 0) return { waitUntil: room.steer_until };
-              return { steer: true, waitUntil: room.steer_until };
-            }
             // Window settled.
             if (member.steer_delivered !== 2) {
               this.finishWithoutSpeech(room, member, "busy");

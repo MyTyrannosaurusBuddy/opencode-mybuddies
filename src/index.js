@@ -155,8 +155,17 @@ function v2Host(ctx) {
       }
     },
     async list(self) {
-      const page = await session.list({ directory: location.directory, limit: 30, archived: false }, apiOptions());
-      return { sessions: page.data.filter((item) => item.id !== self).map(({ id, title }) => ({ id, title })) };
+      // Walk every page so more than one screen of sessions is listed.
+      const entries = [];
+      let next;
+      do {
+        const page = await session.list({
+          directory: location.directory, limit: 100, archived: false, ...(next ? { next } : {}),
+        }, apiOptions());
+        entries.push(...page.data);
+        next = page.nextToken ?? page.next ?? null;
+      } while (next && entries.length < 1000);
+      return { sessions: entries.filter((item) => item.id !== self).map(({ id, title }) => ({ id, title })) };
     },
     async validateAgents(ids) {
       if (ids.length === 0) return;
@@ -349,6 +358,9 @@ function v1Host(input) {
     async remove(id) {
       value(await client.session.delete({ path: { id }, ...options() }));
     },
+    // OpenCode 1's promptAsync has no idempotency key: notices cannot be
+    // deduplicated on that host, so the caller's messageId is accepted but
+    // unused. V1 delivery stays one-shot by design.
     async notify(id, text) {
       value(await client.session.promptAsync({
         path: { id }, ...options(),

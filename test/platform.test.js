@@ -173,3 +173,41 @@ test("stray flags are rejected instead of silently ignored", async (t) => {
     bus.close();
   }
 });
+
+test("doctor flags a pre-1.0 database as unsupported", async (t) => {
+  const project = join(await sandbox(t), "doctor 旧库");
+  await mkdir(project, { recursive: true });
+  await run(process.execPath, [install, project]);
+  const store = fileURLToPath(new URL("../src/store.js", import.meta.url));
+  const { databasePath } = await import(pathToFileURL(store).href);
+  const path = databasePath(projectDirectory(undefined, project));
+  // Build a current database, then pin it to the pre-release schema 15.
+  const bus = await openBus(path, { project });
+  const { room } = bus.start({ members: [{ session: "A", name: "A", auto: true, agent: null }, { session: "B", name: "B", auto: true, agent: null }], topic: "T", maxRounds: 4, turnMs: 10_000 });
+  bus.close();
+  const { DatabaseSync } = await import("node:sqlite");
+  const legacy = new DatabaseSync(path);
+  legacy.exec("ALTER TABLE member DROP COLUMN round_since; ALTER TABLE member DROP COLUMN steer_attempt; ALTER TABLE member DROP COLUMN last_execution; ALTER TABLE member DROP COLUMN interrupted_execution; PRAGMA user_version=15;");
+  legacy.close();
+  const result = await new Promise((resolve) => {
+    execFile(process.execPath, [inspect, "--project", project, "doctor"], { env: { ...process.env, MYBUDDIES_STATE_DIR: process.env.MYBUDDIES_STATE_DIR } }, (error, stdout) => resolve({ error, stdout }));
+  });
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.schema, 15);
+  assert.equal(report.supported, false);
+  assert.equal(report.ok, false);
+});
+
+test("install sweeps stale release directories", async (t) => {
+  const project = join(await sandbox(t), "清理 项目");
+  await mkdir(project, { recursive: true });
+  await run(process.execPath, [install, project]);
+  const releases = join(project, ".opencode", "mybuddies-releases");
+  await mkdir(join(releases, "aaaa00000000000000000000"), { recursive: true });
+  await writeFile(join(releases, "aaaa00000000000000000000", "index.js"), "old");
+  await mkdir(join(releases, ".stage-999"), { recursive: true });
+  await run(process.execPath, [install, project]);
+  const names = (await readdir(releases)).filter((name) => !name.startsWith(".stage-"));
+  assert.equal(names.length, 1);
+  assert.match(names[0], /^[a-f0-9]{24}$/u);
+});

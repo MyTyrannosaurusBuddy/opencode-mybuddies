@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 const marker = "// Managed by opencode-mybuddies install.js";
@@ -75,6 +75,18 @@ function install(project) {
     }
   }
   console.log(`MyBuddies installed for ${project}. Reload OpenCode to activate it.`);
+  // Sweep stale release directories. A running old process has already
+  // imported everything it needs from its release (the entry only imports
+  // index/runtime/store at load time), so removing other versions is safe;
+  // files still locked on Windows are simply retried on the next install.
+  for (const candidate of readdirSync(releases)) {
+    if (candidate === id || candidate.startsWith(".stage-")) continue;
+    try {
+      rmSync(join(releases, candidate), { recursive: true, force: true });
+    } catch {
+      // Locked by a live process: leave it for the next install.
+    }
+  }
 }
 
 const [directory, ...unexpected] = process.argv.slice(2);
