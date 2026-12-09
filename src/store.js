@@ -22,7 +22,7 @@ const resumedGraceMs = 10_000;
 const longThoughtCapMs = 30 * 60_000;
 // A busy holder gets this long to pick the token up (via mybuddies_read) from
 // within its running work before the turn is skipped as busy.
-export const busySteerWindowMs = 30_000;
+export const busySteerWindowMs = 180_000;
 // A failed steer delivery is retried inside its window under a short backoff.
 export const steerRetryMs = 5_000;
 const wakeDeltaBytes = 4_096;
@@ -1438,7 +1438,7 @@ class Bus {
       if (state === "busy" && !retry) {
         // A busy holder gets one bounded chance to pick the token up from within
         // its running work. The window closes once at the earlier of the turn
-        // deadline and the 30-second grace, survives restarts, and is never
+        // deadline and the 3-minute grace, survives restarts, and is never
         // extended: reading, waiting and resending all use the same deadline.
         if (busySince !== undefined && room.read_through === null) {
           // A snapshot whose execution predates the shared monotonic record is

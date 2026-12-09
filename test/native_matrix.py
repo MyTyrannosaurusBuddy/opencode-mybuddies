@@ -49,8 +49,9 @@ def verify(release, binary):
         print(f"{platform.system()} {platform.machine()} · OpenCode {release} · {scenario}", flush=True)
         # OpenCode 1 gets room for a boot retry: its first boot occasionally
         # never answers HTTP on fresh runners, so the harness may restart it.
+        # The busy scenario needs the whole 3-minute takeover window.
         subprocess.run([sys.executable, str(harness), str(binary), *options],
-                       check=True, timeout=480 if v1 else 220)
+                       check=True, timeout=480 if v1 else 480)
     print(f"{len(commands)}/{len(commands)} scenarios passed on OpenCode {release}", flush=True)
 
 

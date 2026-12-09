@@ -3066,7 +3066,7 @@ test("the steer deadline guards a turn-bearing read too", async (t) => {
   });
   fx.advance(3000);
   await runtime.tick();
-  fx.advance(30_001);
+  fx.advance(180_001);
   assert.throws(() => bus.read("B", { room, turn: 2 }), /moved on/);
 });
 
@@ -3191,7 +3191,7 @@ test("an expired undelivered window is not reopened after a restart", async (t) 
   fx.advance(3000);
   await first.tick();
   assert.equal(bus.get("SELECT steer_delivered AS d FROM member WHERE room_id=? AND name='B'", room).d, 0);
-  fx.advance(31_000);
+  fx.advance(70_001);
   fx.close(bus);
   const reopened = await fx.open();
   const steers = [];
@@ -3267,7 +3267,7 @@ test("an expired unread window is skipped even when the holder turns idle", asyn
   });
   fx.advance(3000);
   await runtime.tick();
-  fx.advance(30_001);
+  fx.advance(180_001);
   await runtime.tick();
   assert.equal(bus.status("A").holder, "A");
   // B turns idle afterwards: it must not get a body-bearing wake.
@@ -3338,7 +3338,7 @@ test("an expired holder cannot peek through the audit log", async (t) => {
   });
   fx.advance(3000);
   await runtime.tick();
-  fx.advance(30_001);
+  fx.advance(180_001);
   const denied = await runtime.invoke("mybuddies_log", "B", { room });
   assert.equal(denied.ok, false);
   assert.match(denied.error, /moved on|speaking token/);
@@ -3383,7 +3383,7 @@ test("a stale receipt cannot speak or approve past the deadline", async (t) => {
   const receipt = "stale-receipt";
   bus.run("UPDATE room SET wake_offer=? WHERE id=?",
     JSON.stringify({ receipt, through: bus.room(room).high_water }), room);
-  fx.advance(30_001);
+  fx.advance(180_001);
   assert.throws(() => bus.say("B", { room, turn: 2, receipt, text: "Late speech" }), /moved on/);
   assert.throws(() => bus.pass("B", { room, turn: 2, receipt, outcome: "approve" }), /moved on/);
   assert.equal(bus.room(room).phase, "discussion");
@@ -3466,7 +3466,7 @@ test("a new execution seen after the deadline is settled as skipped", async (t) 
   });
   fx.advance(3000);
   await runtime.tick();
-  fx.advance(30_001);
+  fx.advance(180_001);
   const result = bus.dispatch(room, 2, "busy", { busySince: 900 });
   assert.equal(result, null);
   assert.equal(bus.history(room).at(-1).kind, "busy");
@@ -3568,7 +3568,7 @@ test("an explicit failure settles an unread window without the wait", async (t) 
   fx.advance(3000);
   await runtime.tick();
   assert.equal(bus.get("SELECT steer_delivered AS d FROM member WHERE room_id=? AND name='B'", room).d, 1);
-  // Only 3 of the 30 seconds elapsed; the failure still ends the round now
+  // Only a fraction of the window elapsed; the failure still ends the round now
   // instead of making C wait out the rest of the window.
   runtime.sessionSettled("B", "failed", 500);
   assert.equal(bus.history(room).at(-1).kind, "busy");
@@ -3578,7 +3578,7 @@ test("an explicit failure settles an unread window without the wait", async (t) 
 test("a successful settle keeps the enqueued-notice window", async (t) => {
   const fx = await fixture(t);
   const { bus } = fx;
-  const { room } = bus.start({ members: roster(["A", "B"]), topic: "T", maxRounds: 4, turnMs: 120_000 });
+  const { room } = bus.start({ members: roster(["A", "B"]), topic: "T", maxRounds: 4, turnMs: 240_000 });
   speak(bus, "A", "Opening");
   let settled = false;
   const woken = [];
@@ -3600,7 +3600,7 @@ test("a successful settle keeps the enqueued-notice window", async (t) => {
   assert.deepEqual(woken, []);
   assert.equal(bus.history(room).filter((e) => e.kind === "busy" && e.author === "B").length, 0);
   // The window then closes unread and the token moves on.
-  fx.advance(20_001);
+  fx.advance(180_001);
   await runtime.tick();
   assert.equal(bus.history(room).filter((e) => e.kind === "busy" && e.author === "B").length, 1);
 });
@@ -3718,7 +3718,7 @@ test("a timed-out execution is not steered again on the next round", async (t) =
   fx.advance(3000);
   await runtime.tick();
   assert.deepEqual(steers, [500]);
-  fx.advance(30_001);
+  fx.advance(180_001);
   await runtime.tick();
   assert.equal(bus.status("A").holder, "C");
   // C and A speak; the token returns to B with the same execution still busy:
@@ -3828,7 +3828,7 @@ test("an undelivered notice is retried on the next round", async (t) => {
   fx.advance(3000);
   await runtime.tick();
   assert.deepEqual(steers, [1]);
-  fx.advance(30_001);
+  fx.advance(180_001);
   await runtime.tick();
   assert.equal(bus.status("A").holder, "C");
   // The host recovers while B is still in the same execution: the unused
@@ -3983,7 +3983,7 @@ test("an unknown delivery outcome is spent conservatively, never duplicated", as
   assert.equal(ids[0], ids[1]);
   // The window closes with the outcome still unknown: the chance is spent and
   // no further notice is ever sent for this execution.
-  fx.advance(30_001);
+  fx.advance(180_001);
   await runtime.tick();
   assert.equal(bus.status("A").holder, "C");
   await runtime.tick();
@@ -4026,7 +4026,7 @@ test("a rate-limited retry keeps the delivery outcome unknown", async (t) => {
   assert.equal(ids[0], ids[1]);
   assert.equal(bus.get("SELECT steer_delivered AS d FROM member WHERE room_id=? AND name='B'", room).d, 0);
   // The window closes unknown: the chance is spent, no new id ever goes out.
-  fx.advance(30_001);
+  fx.advance(180_001);
   await runtime.tick();
   assert.equal(bus.status("A").holder, "C");
   await runtime.tick();
@@ -4108,7 +4108,7 @@ test("a reload cannot mistake a retry's refusal for the first delivery", async (
   assert.equal(ids[0], ids[1]);
   assert.equal(reopened.get("SELECT steer_delivered AS d FROM member WHERE room_id=? AND name='B'", room).d, 0);
   // The window closes unknown: the chance is spent and no new id goes out.
-  fx.advance(30_001);
+  fx.advance(180_001);
   await second.tick();
   assert.equal(reopened.status("A").holder, "C");
   await second.tick();
@@ -4240,7 +4240,7 @@ test("an expired window or a parallel verdict voids the delivery claim", async (
   const { room: room2 } = bus2.start({ members: roster(["A", "B"]), topic: "T", maxRounds: 4, turnMs: 120_000 });
   speak(bus2, "A", "Opening");
   bus2.dispatch(room2, 2, "busy", { busySince: 500 });
-  fx2.advance(30_001);
+  fx2.advance(180_001);
   assert.equal(bus2.claimSteerAttempt(room2, 2, "B", 500), null);
 });
 
@@ -4608,7 +4608,7 @@ test("a reliable start event advances the shared record even off the token", asy
   fx.advance(3000);
   await runtime.tick();
   // B is skipped; the token moves on, and B no longer holds it.
-  fx.advance(30_001);
+  fx.advance(180_001);
   await runtime.tick();
   assert.equal(bus.status("A").holder, "C");
   // B's newer execution starts while it does not hold the token: the shared
@@ -4657,7 +4657,7 @@ test("a stale idle snapshot cannot release a wait early", async (t) => {
   const { room } = bus.start({ members: roster(["A", "B"]), topic: "T", maxRounds: 4, turnMs: 60_000 });
   speak(bus, "A", "Opening");
   bus.dispatch(room, 2, "busy", { busySince: 500 });
-  fx.advance(30_001);
+  fx.advance(180_001);
   bus.dispatch(room, 2, "busy", { busySince: 500 });
   bus.dispatch(room, 3, "idle");
   assert.equal(bus.status("A").phase, "waiting");

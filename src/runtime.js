@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { BusError, busySteerWindowMs, limits, requireBus, steerRetryMs } from "./store.js";
+import { BusError, limits, requireBus, steerRetryMs } from "./store.js";
 
 const string = (maxLength, description) => ({ type: "string", minLength: 1, maxLength, description });
 const integer = (minimum, maximum, description) => ({ type: "integer", minimum, maximum, description });

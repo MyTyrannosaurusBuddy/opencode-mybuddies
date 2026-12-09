@@ -58,9 +58,13 @@ def reply(request):
             Model.peer_spoke.wait(timeout=10)
             time.sleep(0.2)
     if latest.get("role") == "user" and "Stay busy for the MyBuddies test." in content:
-        time.sleep(45)
+        # Busy longer than the 3-minute takeover window: the holder must be
+        # skipped, not joined mid-work.
+        time.sleep(200)
     if latest.get("role") == "user" and "Block the worker for the parked test." in content:
-        Model.release_worker.wait(timeout=40)
+        # Block longer than the 3-minute takeover window: the room must park
+        # on a busy skip, not have the worker join mid-block.
+        Model.release_worker.wait(timeout=200)
     if latest.get("role") == "user" and "mybuddies_start" in registered:
         busy = BUSY.search(content)
         parked = PARKED.search(content)
@@ -555,7 +559,7 @@ def exercise(binary, version, scenario, directory, model_port):
                     check = "parked" if parked_case else "busy"
                     api(f"/api/session/{owner}/prompt", {"text": f"Start MyBuddies {check} check for {worker}"})
                     if parked_case:
-                        first = wait_phase("waiting", 0, 220)
+                        first = wait_phase("waiting", 0, 400)
                         assert first["turns_left"] > 1000, first
                         time.sleep(0.5)
                         assert room_state()["turn"] == first["turn"]
@@ -591,7 +595,7 @@ def exercise(binary, version, scenario, directory, model_port):
                         retry(lambda: not session_running(owner), 10)
                         assert room_state()["phase"] == "paused"
                         api(f"/api/session/{owner}/command", {"name": "mybuddies-control", "text": "resume"})
-            events = retry(events_ready, 300 if busy_case else 40)
+            events = retry(events_ready, 300 if busy_case or parked_case else 40)
             verify_operator_access()
             if busy_case:
                 assert events[:3] == [("topic", "main"), ("speech", "main"), ("busy", "busy-peer")], events
