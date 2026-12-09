@@ -760,22 +760,10 @@ class Bus {
       if (prior) return { accepted: prior.seq, kind: prior.kind, replayed: true, ...this.inspect(room.id, session) };
       this.requireActiveTurn(room, member, turn);
       // The steer deadline governs every commit on this round: a stale receipt
-      // cannot speak, skip or approve past it.
+      // cannot speak or pass past it.
       if (member.steer_since > 0 && room.steer_until > 0
         && this.now() >= room.steer_until && room.read_through === null) {
         requireBus(false, "The token has moved on: this round was skipped while you were busy. Wait for your next turn.");
-      }
-      if (outcome === "approve") {
-        // An explicit approval of the version just read closes the discussion
-        // for good: the log is preserved and every seat is released.
-        this.requireCurrentRead(room, receipt);
-        this.append(room.id, room.turn, "approved", member.name);
-        this.append(room.id, room.turn, "closed", member.name);
-        this.enter(room, "closed", 0, 0, "approved");
-        this.run("UPDATE member SET live=0 WHERE room_id=?", room.id);
-        const seq = room.high_water;
-        this.recordCommit(room, session, turn, digest, seq);
-        return { accepted: seq, kind: outcome, ...this.inspect(room.id, session) };
       }
       if (outcome === "ignore_me") {
         this.requireCurrentRead(room, receipt);

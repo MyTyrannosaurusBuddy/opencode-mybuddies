@@ -53,7 +53,7 @@ MyBuddies 创建 `reviewer`、`skeptic` 两个会话，加上你的当前会话�
 | --- | --- | --- |
 | `mybuddies_start` | `/mybuddies-start` | 开讨论 |
 | `mybuddies_say` | — | 发言交棒（也可补充议题；等待中、休眠时任何人可发言） |
-| `mybuddies_read` · `mybuddies_pass` | — | 读增量；让棒（ignore_me 跳过 / busy 忙碌 / pass 暂缓 / approve 审查通过并关闭房间） |
+| `mybuddies_read` · `mybuddies_pass` | — | 读增量；让棒（ignore_me 跳过 / busy 忙碌 / pass 暂缓） |
 | `mybuddies_control` | `/mybuddies-control pause · resume · skip TURN` | 暂停、恢复、跳过 |
 | `mybuddies_close` · `mybuddies_leave` | — | 房主关闭房间；任何成员离场 |
 | `mybuddies_status` · `mybuddies_log` | — | 查看状态、审计记录 |

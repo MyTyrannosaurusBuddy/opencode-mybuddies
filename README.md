@@ -53,7 +53,7 @@ Say what you want; the agent calls the right tool:
 | --- | --- | --- |
 | `mybuddies_start` | `/mybuddies-start` | Open a discussion |
 | `mybuddies_say` | — | Speak and hand off (also topics, and anyone may speak while waiting/sleeping) |
-| `mybuddies_read` · `mybuddies_pass` | — | Read the delta; pass with ignore_me / busy / pass / approve (approve closes a passed review) |
+| `mybuddies_read` · `mybuddies_pass` | — | Read the delta; pass with ignore_me / busy / pass |
 | `mybuddies_control` | `/mybuddies-control pause · resume · skip TURN` | Pause, resume, skip |
 | `mybuddies_close` · `mybuddies_leave` | — | Host closes the room; any member leaves |
 | `mybuddies_status` · `mybuddies_log` | — | Status and audit trail |

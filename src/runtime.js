@@ -81,28 +81,9 @@ export const tools = {
     execute: ({ bus }, args, session) => bus.say(session, args),
   },
   mybuddies_pass: {
-    description: "Hand off your turn. Use ignore_me after reading all current messages when you have nothing new to add, busy if you are working, pass to defer, and approve after reading the reviewed version when it passes and the room should close for good.",
-    input: schema({ room, turn, receipt, outcome: { type: "string", enum: ["ignore_me", "busy", "pass", "approve"] } }, ["turn", "outcome"]),
-    execute: async (runtime, args, session) => {
-      const result = runtime.bus.pass(session, args);
-      if (result.phase === "closed" && result.reason === "approved") {
-        const { host, log, bus } = runtime;
-        const member = bus.membership(session, args.room);
-        await Promise.allSettled(bus.members(member.room_id).map(async (entry) => {
-          if (entry.session_id === session) return;
-          try {
-            await host.notify?.(
-              entry.session_id,
-              "The discussion was approved and closed. Every seat is released; you can start a new discussion anytime.",
-              "MyBuddies · Approved", { notice: "approved" },
-            );
-          } catch (error) {
-            log?.(`MyBuddies approval notice for ${entry.session_id}:`, error);
-          }
-        }));
-      }
-      return result;
-    },
+    description: "Hand off your turn. Use ignore_me after reading all current messages when you have nothing new to add, busy if you are working, and pass to defer.",
+    input: schema({ room, turn, receipt, outcome: { type: "string", enum: ["ignore_me", "busy", "pass"] } }, ["turn", "outcome"]),
+    execute: ({ bus }, args, session) => bus.pass(session, args),
   },
   mybuddies_availability: {
     description: "Set your availability for this room. Mark yourself busy for a while, or withdraw your last ignore_me vote if you have new work to share.",

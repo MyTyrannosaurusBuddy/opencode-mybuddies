@@ -2857,26 +2857,6 @@ test("a wait interjection keeps the cursor behind unread peers", async (t) => {
   assert.equal(after.i, bus.room(room).high_water);
 });
 
-test("an approval closes the room and releases every seat", async (t) => {
-  const { bus } = await fixture(t);
-  const { room } = start(bus, ["A", "B"]);
-  assert.equal(speak(bus, "A", "The patch and tests").holder, "B");
-  readAll(bus, "B");
-  const result = bus.pass("B", { room, turn: 2, outcome: "approve" });
-  assert.equal(result.phase, "closed");
-  assert.equal(bus.room(room).reason, "approved");
-  assert.equal(bus.hasLiveMembership("A"), false);
-  assert.equal(bus.hasLiveMembership("B"), false);
-  assert.ok(bus.history(room).some((entry) => entry.kind === "approved"));
-});
-
-test("an approval requires reading the reviewed version", async (t) => {
-  const { bus } = await fixture(t);
-  const { room } = start(bus, ["A", "B"]);
-  speak(bus, "A", "The patch");
-  assert.throws(() => bus.pass("B", { room, turn: 2, outcome: "approve" }), /Read all current/);
-});
-
 test("a legacy refresh resends under a new message id", async (t) => {
   const fx = await fixture(t);
   const { bus } = fx;
@@ -3366,7 +3346,7 @@ test("an active steer window never delivers the body, even to an idle holder", a
   assert.equal(bus.room(room).wake_offer, null);
 });
 
-test("a stale receipt cannot speak or approve past the deadline", async (t) => {
+test("a stale receipt cannot speak or pass past the deadline", async (t) => {
   const fx = await fixture(t);
   const { bus } = fx;
   const { room } = bus.start({ members: roster(["A", "B"]), topic: "T", maxRounds: 4, turnMs: 120_000 });
@@ -3385,7 +3365,7 @@ test("a stale receipt cannot speak or approve past the deadline", async (t) => {
     JSON.stringify({ receipt, through: bus.room(room).high_water }), room);
   fx.advance(180_001);
   assert.throws(() => bus.say("B", { room, turn: 2, receipt, text: "Late speech" }), /moved on/);
-  assert.throws(() => bus.pass("B", { room, turn: 2, receipt, outcome: "approve" }), /moved on/);
+  assert.throws(() => bus.pass("B", { room, turn: 2, receipt, outcome: "pass" }), /moved on/);
   assert.equal(bus.room(room).phase, "discussion");
 });
 
