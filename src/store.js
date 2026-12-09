@@ -1006,7 +1006,7 @@ class Bus {
         // A position pointing past the roster must not throw mid-skip: report
         // the room state instead of skipping nobody. Bun returns null (not
         // undefined) for a missing row, so check both.
-        requireBus(holder != null, "The room points at a departed seat; use mybuddies_control resume or mybuddies_close to recover it.");
+        requireBus(holder != null, "The room points at a departed seat and cannot skip; mybuddies_close the room and start a new discussion.");
         this.finishWithoutSpeech(room, holder, "operator_skip");
       }
       return this.inspect(room.id, session);

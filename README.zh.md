@@ -8,7 +8,7 @@ MyBuddies 给 OpenCode 装上一条共享讨论总线：多个 AI 会话组成�
 opencode plugin add github:MyTyrannosaurusBuddy/opencode-mybuddies
 ```
 
-然后 `opencode reload`（或重启）。手动安装：在项目目录运行 `node /path/to/opencode-mybuddies/install.js .`（需 Node.js 22.13+），随后 reload。升级用 `opencode plugin update`，或重跑安装脚本。版本缓存不会被自动清理；运行 `node /path/to/opencode-mybuddies/install.js . --prune-releases` 可删除一周未动过的受管版本（当前生效的与非受管内容会保留）。
+然后 `opencode reload`（或重启）。手动安装：在项目目录运行 `node /path/to/opencode-mybuddies/install.js .`（需 Node.js 22.13+），随后 reload。升级用 `opencode plugin update`，或重跑安装脚本。版本缓存不会被自动清理；等所有运行中的 OpenCode 进程都重载到新版本后，旧 release 目录可手动删除。
 
 ## 快速开始
 

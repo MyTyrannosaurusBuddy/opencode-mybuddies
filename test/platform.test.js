@@ -203,30 +203,6 @@ test("doctor flags a pre-1.0 database as unsupported", async (t) => {
   assert.equal(report.ok, false);
 });
 
-test("--prune-releases removes only managed stale versions", async (t) => {
-  const project = join(await sandbox(t), "清理 项目");
-  await mkdir(project, { recursive: true });
-  await run(process.execPath, [install, project]);
-  const releases = join(project, ".opencode", "mybuddies-releases");
-  const entry = join(project, ".opencode", "plugins", "mybuddies.js");
-  const pinned = (await readFile(entry, "utf8")).match(/mybuddies-releases\/([a-f0-9]{24})\//u)[1];
-  const stale = "a".repeat(24);
-  await mkdir(join(releases, stale, "src"), { recursive: true });
-  await writeFile(join(releases, stale, "src", "index.js"), "old");
-  const weekAgo = new Date(Date.now() - 8 * 86400_000);
-  await utimes(join(releases, stale), weekAgo, weekAgo);
-  // An unmanaged manual backup must survive the prune.
-  const backup = join(releases, "manual-backup");
-  await mkdir(join(backup, "src"), { recursive: true });
-  await writeFile(join(backup, "src", "index.js"), "precious");
-  await utimes(backup, weekAgo, weekAgo);
-  await run(process.execPath, [install, project, "--prune-releases"]);
-  const names = await readdir(releases);
-  assert.ok(names.includes(pinned), names.join(","));
-  assert.ok(!names.includes(stale), names.join(","));
-  assert.ok(names.includes("manual-backup"), names.join(","));
-});
-
 test("concurrent installs of different versions never unlink the entry target", async (t) => {
   const project = join(await sandbox(t), "并发 版本");
   await mkdir(project, { recursive: true });
