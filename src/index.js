@@ -239,11 +239,11 @@ async function setup(ctx) {
     await ctx.command.transform((editor) => {
       editor.add({
         name: "mybuddies-start",
-        description: "Start a discussion. Usage: /mybuddies-start reviewer,skeptic | your topic",
+        description: "Start a discussion. Usage: /mybuddies-start alice,bob | your topic",
         async execute({ sessionID, prompt }) {
           const text = prompt.text ?? "";
           const divider = text.indexOf("|");
-          requireBus(divider >= 0, "Usage: /mybuddies-start reviewer,skeptic | your topic");
+          requireBus(divider >= 0, "Usage: /mybuddies-start alice,bob | your topic");
           const peers = text.slice(0, divider).split(",").map((name) => ({ name }));
           const result = await runtime.invoke("mybuddies_start", sessionID, { peers, topic: text.slice(divider + 1) });
           if (!result.ok) throw new BusError(result.error);
