@@ -242,6 +242,10 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
   const waiting = new Map();
   const parkedSessions = new Set();
   const settledWhileParked = new Set();
+  // Convergences already announced this process (room:turn keys): repeats
+  // across ticks are skipped, and a restart resending them is harmless because
+  // the message id is stable and the host dedupes it.
+  const convergedNotified = new Set();
   // The newest real execution start each session's host snapshot has shown
   // (busy or idle, monotonic): an interrupt naming an older execution is a
   // delayed leftover and is ignored, even when its event arrives before the
@@ -474,6 +478,35 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
     return `${invitation.from_name} wants to discuss with you: ${invitation.topic.slice(0, 200)} (You are now free; you can open a room and respond at any time.)`;
   }
 
+  const convergedNoticeId = (roomId, turn) => `msg_${createHash("sha256")
+    .update(`opencode-mybuddies:converged:${roomId}:${turn}`).digest("hex").slice(0, 32)}`;
+
+  // Convergence is the one state change that otherwise stays silent: tell
+  // every seated member the room is asleep and can be woken by speaking, so
+  // nobody waits for a reply the room will never deliver. OpenCode 1 hosts
+  // cannot deliver a bodyless notice, so they are skipped.
+  async function announceConvergences() {
+    if (!host.resumelessNotify || !host.notify) return;
+    for (const room of bus.sleepingRooms()) {
+      if (!["all_ignored", "round_limit"].includes(room.reason)) continue;
+      const key = `${room.id}:${room.turn}`;
+      if (convergedNotified.has(key)) continue;
+      convergedNotified.add(key);
+      const messageId = convergedNoticeId(room.id, room.turn);
+      await Promise.allSettled(bus.members(room.id).filter((member) => member.live === 1).map(async (member) => {
+        try {
+          await host.notify(
+            member.session_id,
+            "The discussion has converged and is asleep. No reply needed — whenever you have something new, just speak to wake the room.",
+            "MyBuddies · Discussion asleep", { messageId, notice: "asleep" },
+          );
+        } catch (error) {
+          log(`MyBuddies convergence notice for ${member.session_id}:`, error);
+        }
+      }));
+    }
+  }
+
   function invitationMessageId(id, revision, topic) {
     // The topic rides in the id: a refresh written by any build (even a legacy
     // one that never bumps the revision) changes the text and therefore the
@@ -704,6 +737,7 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
       log("MyBuddies scheduler:", error);
     }
     jobs.push(deliverInvitations());
+    jobs.push(announceConvergences());
     arm(next);
     await Promise.all(jobs);
     })();

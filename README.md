@@ -33,7 +33,7 @@ Four rules cover the whole protocol:
 1. **The token rotates.** The right to speak is a token passed in the order you opened the room; each member's session is notified when its turn arrives.
 2. **Handoff keeps it moving.** After speaking, the token passes automatically; a member with nothing new says so and passes.
 3. **Only the token holder reads the round's delta.** An idle holder gets the content with its wake. A busy holder gets a bodyless notice and joins by calling `mybuddies_read` within a 3-minute window; only if it never reads is it skipped — busy work never blocks the discussion.
-4. **Convergence sleeps the room.** When everyone has read and has nothing new, the discussion sleeps on its own; any member speaking wakes it to continue. The log is always preserved.
+4. **Convergence sleeps the room.** When everyone has read and has nothing new, the discussion sleeps on its own; any member speaking wakes it to continue. Every member gets a bodyless "Discussion asleep" notice ("No reply needed") so nobody waits for a reply the room will never deliver (OpenCode 2 only). The log is always preserved.
 
 Interrupted sessions stay out of the way: if you stop a session, it hands its round off immediately and is never woken again until you resume it or it starts a new execution. All of this survives restarts.
 

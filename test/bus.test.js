@@ -4763,3 +4763,45 @@ test("an unavailable member returning to the project resets the grace period", a
   assert.equal(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u, 0);
   assert.equal(bus.hasLiveMembership("B"), true);
 });
+
+test("convergence notifies every member once, with a stable id", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  const notified = [];
+  const runtime = createRuntime(bus, {
+    resumelessNotify: true,
+    notify: async (id, text, description, options) => {
+      notified.push({ id, text, description, messageId: options?.messageId });
+    },
+  });
+  speak(bus, "A", "Opening");
+  readAll(bus, "B");
+  bus.pass("B", { room, turn: 2, outcome: "ignore_me" });
+  assert.equal(bus.room(room).phase, "sleeping");
+  await runtime.tick();
+  assert.equal(notified.length, 2);
+  for (const entry of notified) {
+    assert.match(entry.text, /No reply needed/);
+    assert.match(entry.description, /Discussion asleep/);
+    assert.match(entry.messageId, /^msg_[a-f0-9]{32}$/);
+  }
+  // The same convergence never notifies twice.
+  await runtime.tick();
+  assert.equal(notified.length, 2);
+});
+
+test("convergence notices are skipped on hosts without resumeless notify (OpenCode 1)", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  const notified = [];
+  const runtime = createRuntime(bus, {
+    notify: async (id, text) => { notified.push({ id, text }); },
+  });
+  speak(bus, "A", "Opening");
+  readAll(bus, "B");
+  bus.pass("B", { room, turn: 2, outcome: "ignore_me" });
+  await runtime.tick();
+  assert.deepEqual(notified, []);
+});

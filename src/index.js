@@ -78,6 +78,9 @@ function v2Host(ctx) {
   return {
     retryWake: true,
     includeWakeDelta: true,
+    // Bodyless notices land in the inbox without resuming the session, so the
+    // convergence notice is safe to deliver on this host.
+    resumelessNotify: true,
     eventTypes: [executionStarted, ...terminalEvents],
     observe(event) {
       // Older hosts can deliver events outside the requested types.

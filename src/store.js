@@ -330,6 +330,10 @@ class Bus {
     return this.all("SELECT DISTINCT session_id AS id FROM member WHERE live=1").map((row) => row.id);
   }
 
+  sleepingRooms() {
+    return this.all("SELECT id, turn, reason FROM room WHERE phase='sleeping'");
+  }
+
   hasLiveMembership(session) {
     return Boolean(this.get("SELECT 1 FROM member WHERE session_id=? AND live=1", session));
   }
