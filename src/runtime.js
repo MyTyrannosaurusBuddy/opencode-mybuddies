@@ -150,9 +150,8 @@ export const tools = {
       const result = runtime.bus.leave(session, args.room);
       const remaining = runtime.bus.members(member.room_id).filter((entry) => entry.live === 1);
       // Too few rotating members left: every remaining member needs to know.
-      if (result.departed && result.undermanned && result.phase !== "closed") {
-        await runtime.announceDeparture(member.name, member.room_id, remaining);
-      }
+      // The undermanned sleep notice is delivered by the convergence
+      // sweep, which covers every departure source under one stable id.
       // Pending invitations are delivered by the next scheduler sweep, which
       // checks the recipient's idle state instead of poking a busy session.
       return result;
@@ -242,10 +241,13 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
   const waiting = new Map();
   const parkedSessions = new Set();
   const settledWhileParked = new Set();
-  // Convergences already announced this process (room:turn keys): repeats
-  // across ticks are skipped, and a restart resending them is harmless because
-  // the message id is stable and the host dedupes it.
+  // Convergences already announced this process (room:turn:session keys):
+  // repeats across ticks are skipped, and a restart resending them is harmless
+  // because the message id is stable and the host dedupes it.
   const convergedNotified = new Set();
+  // Per-session probe sequence numbers, shared across ticks: they make every
+  // probe result orderable so the store can reject delayed ones.
+  const hostProbeSeq = new Map();
   // The newest real execution start each session's host snapshot has shown
   // (busy or idle, monotonic): an interrupt naming an older execution is a
   // delayed leftover and is ignored, even when its event arrives before the
@@ -396,10 +398,8 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
       try {
         const member = bus.membership(task.session_id);
         const result = bus.leave(task.session_id, task.id);
-        if (result.departed && result.undermanned && result.phase !== "closed") {
-          const remaining = bus.members(member.room_id).filter((entry) => entry.live === 1);
-          void announceDeparture(member.name, member.room_id, remaining);
-        }
+        // The undermanned sleep notice is delivered by the convergence
+        // sweep, which covers every departure source under one stable id.
       } catch (error) {
         log("MyBuddies deleted-seat departure:", error);
       }
@@ -485,10 +485,14 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
   async function announceConvergences() {
     if (!host.resumelessNotify || !host.notify) return;
     for (const room of bus.sleepingRooms()) {
-      if (!["all_ignored", "round_limit"].includes(room.reason)) continue;
       const text = room.reason === "all_ignored"
         ? "The discussion has converged and is asleep. No reply needed — whenever you have something new, just speak to wake the room."
-        : "The discussion's round budget ran out and it is asleep. No reply needed — whenever you have something new, just speak to wake the room.";
+        : room.reason === "round_limit"
+          ? "The discussion's round budget ran out and it is asleep. No reply needed — whenever you have something new, just speak to wake the room."
+          : room.reason === "last_member"
+            ? "The discussion is asleep because too few members remain. No reply needed — the last member can leave to close the room, or speak to keep it alive."
+            : null;
+      if (text === null) continue;
       for (const member of bus.members(room.id).filter((entry) => entry.live === 1)) {
         const key = `${room.id}:${room.turn}:${member.session_id}`;
         if (convergedNotified.has(key)) continue;
@@ -497,7 +501,7 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
         const current = bus.sleepingRooms().find((entry) => entry.id === room.id);
         if (!current || current.turn !== room.turn) break;
         const messageId = `msg_${createHash("sha256")
-          .update(`opencode-mybuddies:converged:${room.id}:${room.turn}:${member.session_id}`)
+          .update(`opencode-mybuddies:asleep:${room.id}:${room.turn}:${member.session_id}`)
           .digest("hex").slice(0, 32)}`;
         try {
           // Re-validate the recipient before sending: a member who left (and
@@ -523,20 +527,6 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
     // one that never bumps the revision) changes the text and therefore the
     // id, so a resent note is never deduplicated into the stale body.
     return `msg_${createHash("sha256").update(`opencode-mybuddies:invitation:${id}:${revision}:${topic}`).digest("hex").slice(0, 32)}`;
-  }
-
-  async function announceDeparture(leaverName, roomId, remaining) {
-    await Promise.allSettled(remaining.map(async (entry) => {
-      try {
-        await host.notify?.(
-          entry.session_id,
-          `${leaverName} left this room; the discussion is asleep now that too few members remain. The host can mybuddies_close to release everyone, or a remaining member can mybuddies_leave.`,
-          "MyBuddies · Discussion asleep", { notice: "asleep" },
-        );
-      } catch (error) {
-        log(`MyBuddies undermanned notice for ${entry.session_id}:`, error);
-      }
-    }));
   }
 
   async function deliverOne(invitation) {
@@ -597,6 +587,11 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
     const now = bus.now();
     const members = bus.parkedMembers(task.id, task.turn).filter((member) => member.busy_until <= now);
     await Promise.allSettled(members.map(async (member) => {
+      // Each probe claims a sequence number in the bus's shared monotonic
+      // clock (bumped locally when the clock does not move): delayed results
+      // are rejected by the store before they can touch newer state.
+      const probeAt = Math.max(bus.now(), (hostProbeSeq.get(member.session_id) ?? 0) + 1);
+      hostProbeSeq.set(member.session_id, probeAt);
       const { state, lastExecution } = await host.state(member.session_id);
       if (lastExecution !== undefined) {
         hostExecutions.set(member.session_id, Math.max(lastExecution, hostExecutions.get(member.session_id) ?? 0));
@@ -606,14 +601,15 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
       // session while the plugin was away: lift the stale stop first, so the
       // wait can release on the very next recheck.
       if (bus.reconcileStop(member.session_id, lastExecution)) arm(bus.now());
+      // The probe result is submitted through the single transactional entry:
+      // a response from another room or turn, or older than the newest
+      // accepted probe, changes nothing.
+      bus.submitProbe(member.session_id, task.id, task.turn, probeAt, state, lastExecution);
       if (state === "deleted" && !stopped && bus.hasLiveMembership(member.session_id)) {
         try {
-          const record = bus.membership(member.session_id);
-          const result = bus.leave(member.session_id, task.id);
-          if (result.departed && result.undermanned && result.phase !== "closed") {
-            const remaining = bus.members(record.room_id).filter((entry) => entry.live === 1);
-            void announceDeparture(record.name, record.room_id, remaining);
-          }
+          bus.leave(member.session_id, task.id);
+          // The undermanned sleep notice is delivered by the convergence
+          // sweep, which covers every departure source under one stable id.
         } catch (error) {
           log("MyBuddies deleted-seat departure:", error);
         }
@@ -628,11 +624,6 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
           arm(bus.now());
         }
         return;
-      }
-      if (!stopped && (state === "idle" || state === "busy")) {
-        // Reachable again, idle or mid-work: the absence timer starts over —
-        // but only on a snapshot at least as fresh as the shared record.
-        bus.clearUnavailable(member.session_id, lastExecution);
       }
       // Only a truly idle member releases the wait: unavailable, archived and
       // user-interrupted members keep blocking at the low probe rate instead of
@@ -752,7 +743,7 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
   const runtime = {
     bus, host, start, tick,
     deliverInvitation: deliverOne,
-    announceDeparture,
+
     async invoke(id, session, input) {
       const tool = tools[id];
       const job = (async () => {
@@ -826,10 +817,8 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
       try {
         const member = bus.membership(session);
         const result = bus.leave(session, member.room_id);
-        if (result.departed && result.undermanned && result.phase !== "closed") {
-          const remaining = bus.members(member.room_id).filter((entry) => entry.live === 1);
-          void announceDeparture(member.name, member.room_id, remaining);
-        }
+        // The undermanned sleep notice is delivered by the convergence
+        // sweep, which covers every departure source under one stable id.
         arm(bus.now());
       } catch (error) {
         if (!(error instanceof BusError)) log("MyBuddies memberDeleted:", error);

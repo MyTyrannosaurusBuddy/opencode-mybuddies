@@ -8,7 +8,7 @@ export const limits = { members: 8, topic: 4000, speech: 6000, page: 3 };
 // users or models choosing a budget. This just stops an endless loop burning
 // tokens if nobody ever converges.
 export const maxRoundsFuse = 1000;
-export const schemaVersion = 21;
+export const schemaVersion = 22;
 const inspectedKinds = "'topic','speech'";
 const wakeLeaseMs = 8_000;
 const speakerGraceMs = 1_200;
@@ -153,7 +153,7 @@ class Bus {
           round_since INTEGER NOT NULL DEFAULT 0, interrupted_since INTEGER NOT NULL DEFAULT 0,
           interrupted_execution INTEGER NOT NULL DEFAULT 0,
           last_execution INTEGER NOT NULL DEFAULT 0, steer_attempt INTEGER NOT NULL DEFAULT 0,
-          unavailable_since INTEGER NOT NULL DEFAULT 0,
+          unavailable_since INTEGER NOT NULL DEFAULT 0, probe_at INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY (room_id, position), UNIQUE (room_id, session_id), UNIQUE (room_id, name)
         );
         CREATE UNIQUE INDEX member_active_session ON member(session_id) WHERE live = 1;
@@ -255,6 +255,17 @@ class Bus {
           this.db.exec("ALTER TABLE member ADD COLUMN unavailable_since INTEGER NOT NULL DEFAULT 0");
         }
         this.db.exec("PRAGMA user_version=21");
+      }
+      if (schema < 22) {
+        // The newest accepted probe for a member, in the bus's monotonic
+        // clock: delayed probe results (older than the last accepted one) are
+        // rejected outright, so an old idle response can neither clear a
+        // newer absence nor touch a different room's state.
+        const memberCols = this.all("PRAGMA table_info(member)").map((column) => column.name);
+        if (!memberCols.includes("probe_at")) {
+          this.db.exec("ALTER TABLE member ADD COLUMN probe_at INTEGER NOT NULL DEFAULT 0");
+        }
+        this.db.exec("PRAGMA user_version=22");
       }
   }
 
@@ -1540,6 +1551,37 @@ class Bus {
       // the full departure transition, identical to an explicit leave (host
       // handover, wait-list filtering, seat repair, undermanned parking).
       this.departSeat(room, member);
+      return true;
+    });
+  }
+
+  // The single entry point for probe results: the room, turn and seat are
+  // re-validated, a delayed result (older than the newest accepted probe, in
+  // the bus's shared monotonic clock) is rejected across instances, and only
+  // a fresh result may change the absence state. Unavailable starts the
+  // absence timer; idle/busy clears it when the snapshot is at least as fresh
+  // as the shared execution record.
+  submitProbe(session, roomId, turn, probeAt, state, lastExecution) {
+    return this.write(() => {
+      const member = this.get("SELECT * FROM member WHERE session_id=? AND live=1", session);
+      if (!member || member.room_id !== roomId) return false;
+      const room = this.room(roomId);
+      if (room.turn !== turn) return false;
+      if (!(probeAt > member.probe_at)) return false;
+      this.run("UPDATE member SET probe_at=? WHERE room_id=? AND position=?",
+        probeAt, member.room_id, member.position);
+      if (state === "unavailable" || state === "archived") {
+        if (member.unavailable_since === 0) {
+          this.run("UPDATE member SET unavailable_since=? WHERE room_id=? AND position=?",
+            this.now(), member.room_id, member.position);
+        }
+      } else if (state === "idle" || state === "busy") {
+        if (member.unavailable_since > 0
+          && !(lastExecution !== undefined && lastExecution < member.last_execution)) {
+          this.run("UPDATE member SET unavailable_since=0 WHERE room_id=? AND position=?",
+            member.room_id, member.position);
+        }
+      }
       return true;
     });
   }
