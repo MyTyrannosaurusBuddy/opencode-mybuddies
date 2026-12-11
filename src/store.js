@@ -1038,118 +1038,127 @@ class Bus {
   leave(session, id) {
     return this.write(() => {
       const member = this.membership(session, id);
-      let room = this.room(member.room_id);
+      const room = this.room(member.room_id);
       requireBus(room.phase !== "closed", "This room is archived.");
       // Repeats are a no-op: the seat is already released and the departure was
       // already recorded and announced.
       if (member.live !== 1) {
         return { ...this.inspect(room.id, session), departed: false, undermanned: this.undermanned(room) };
       }
-      const successor = member.position === 0
-        ? this.members(room.id).filter((candidate) => candidate.live === 1 && candidate.position > 0)
-          .sort((a, b) => a.position - b.position)[0]
-        : null;
-      // Mark the seat empty first: every transition below must see the room
-      // without the departing member (rotations, unanimity, blockers).
-      this.run("UPDATE member SET live=0 WHERE room_id=? AND position=?", room.id, member.position);
-      // A holder leaving hands the token off before the seat changes, even past
-      // its deadline: the room must never point at a departed seat.
-      if (activePhase(room.phase) && room.position === member.position) {
-        this.finishWithoutSpeech(room, member, "left");
-        room = this.room(room.id);
-      } else {
-        this.append(room.id, room.turn, "left", member.name);
-      }
-      // A paused room may still point at the departed holder; move the seat
-      // within the rotation pool only.
-      if (room.phase === "paused" && room.position === member.position) {
-        const pool = this.rotatingPool(room)
-          .filter((candidate) => candidate.position !== member.position);
-        const next = pool.find((candidate) => candidate.position > member.position) ?? pool[0];
-        this.run("UPDATE room SET position=? WHERE id=?", next?.position ?? 0, room.id);
-      }
-      if (member.position === 0) {
-        if (successor) {
-          // The opener leaving hands the host seat to the next live member. A
-          // spectating host seat is handed over as a participating seat, so the
-          // rotation pool keeps every remaining member.
-          this.append(room.id, room.turn, "owner_left", member.name, successor.name);
-          const old = successor.position;
-          this.run("UPDATE member SET position=-1 WHERE room_id=? AND position=0", room.id);
-          this.run("UPDATE member SET position=0 WHERE room_id=? AND position=?", room.id, old);
-          this.run("UPDATE member SET position=?, live=0 WHERE room_id=? AND position=-1", old, room.id);
-          this.run("UPDATE room SET host_spectates=0 WHERE id=?", room.id);
-          // Keep the current holder seat pointed at the same member across the
-          // swap. A sleeping seat has no holder; keep it on the host seat.
-          const current = this.room(room.id);
-          if (current.phase === "sleeping") {
-            this.run("UPDATE room SET position=0 WHERE id=?", room.id);
-          } else if (current.position === 0) this.run("UPDATE room SET position=? WHERE id=?", old, room.id);
-          else if (current.position === old) this.run("UPDATE room SET position=0 WHERE id=?", room.id);
-        } else {
-          this.append(room.id, room.turn, "closed", member.name);
-          this.enter(room, "closed", 0, 0, "owner_closed");
-          this.run("UPDATE member SET live=0 WHERE room_id=?", room.id);
-        }
-      }
-      // A room must not keep waiting for a member who just left, even across a pause.
-      const priorWaiting = room.phase === "waiting"
-        || (room.phase === "paused" && (JSON.parse(room.paused_from ?? '{"phase":"discussion"}').phase === "waiting"));
-      if (priorWaiting && room.blocked_sessions !== null) {
-        const blocked = JSON.parse(room.blocked_sessions).filter((session) => session !== member.session_id);
-        if (blocked.length === 0) {
-          if (room.phase === "waiting") {
-            const pool = this.rotatingPool(room);
-            const index = pool.findIndex((candidate) => candidate.position >= room.position);
-            const next = (index >= 0 ? pool[index] : pool[0])?.position ?? 0;
-            this.resumeRotation(room, next);
-            room = this.room(room.id);
-          } else {
-            this.run("UPDATE room SET paused_from=?, blocked_sessions=NULL WHERE id=?",
-              JSON.stringify({ phase: "discussion", reason: null }), room.id);
-          }
-        } else {
-          this.run("UPDATE room SET blocked_sessions=?, wake_at=? WHERE id=?",
-            JSON.stringify(blocked), this.now(), room.id);
-        }
-      }
-      // Defense in depth: an empty room closes itself.
-      if (room.phase !== "closed") {
-        const { remaining } = this.get("SELECT COUNT(*) AS remaining FROM member WHERE room_id=? AND live=1", room.id);
-        if (remaining === 0) {
-          this.append(room.id, room.turn, "closed", member.name);
-          this.enter(room, "closed", 0, 0, "owner_closed");
-          room = this.room(room.id);
-        }
-      }
-      // A room's seat must always point at a seated member, or the scheduler
-      // finds nothing to run even when the wait can resolve.
-      let currentRoom = this.room(room.id);
-      if (currentRoom.phase === "waiting" || activePhase(currentRoom.phase)) {
-        const seated = this.members(currentRoom.id).some((candidate) =>
-          candidate.position === currentRoom.position && candidate.live === 1);
-        if (!seated) {
-          const pool = this.rotatingPool(currentRoom);
-          const index = pool.findIndex((candidate) => candidate.position >= currentRoom.position);
-          const next = (index >= 0 ? pool[index] : pool[0])?.position ?? 0;
-          this.run("UPDATE room SET position=? WHERE id=?", next, currentRoom.id);
-        }
-      }
-      // A single remaining rotating member has nobody to rotate with: park the
-      // room asleep instead of spinning a one-person discussion or waiting
-      // forever.
-      currentRoom = this.room(room.id);
-      if ((currentRoom.phase === "discussion" || currentRoom.phase === "waiting")
-        && this.undermanned(currentRoom)) {
-        this.sleep(currentRoom, "last_member");
-        currentRoom = this.room(room.id);
-      }
+      const currentRoom = this.departSeat(room, member);
       return {
         ...this.inspect(currentRoom.id, session),
         departed: true,
         undermanned: this.undermanned(currentRoom),
       };
     });
+  }
+
+  // The full departure transition, shared by the explicit leave and the
+  // automatic expired-unavailable departure: holder handoff, host-seat
+  // handover or closure, wait-list filtering, seat repair and undermanned
+  // parking all happen here, so both paths behave identically.
+  departSeat(room, member) {
+    const successor = member.position === 0
+      ? this.members(room.id).filter((candidate) => candidate.live === 1 && candidate.position > 0)
+        .sort((a, b) => a.position - b.position)[0]
+      : null;
+    // Mark the seat empty first: every transition below must see the room
+    // without the departing member (rotations, unanimity, blockers).
+    this.run("UPDATE member SET live=0 WHERE room_id=? AND position=?", room.id, member.position);
+    // A holder leaving hands the token off before the seat changes, even past
+    // its deadline: the room must never point at a departed seat.
+    if (activePhase(room.phase) && room.position === member.position) {
+      this.finishWithoutSpeech(room, member, "left");
+      room = this.room(room.id);
+    } else {
+      this.append(room.id, room.turn, "left", member.name);
+    }
+    // A paused room may still point at the departed holder; move the seat
+    // within the rotation pool only.
+    if (room.phase === "paused" && room.position === member.position) {
+      const pool = this.rotatingPool(room)
+        .filter((candidate) => candidate.position !== member.position);
+      const next = pool.find((candidate) => candidate.position > member.position) ?? pool[0];
+      this.run("UPDATE room SET position=? WHERE id=?", next?.position ?? 0, room.id);
+    }
+    if (member.position === 0) {
+      if (successor) {
+        // The opener leaving hands the host seat to the next live member. A
+        // spectating host seat is handed over as a participating seat, so the
+        // rotation pool keeps every remaining member.
+        this.append(room.id, room.turn, "owner_left", member.name, successor.name);
+        const old = successor.position;
+        this.run("UPDATE member SET position=-1 WHERE room_id=? AND position=0", room.id);
+        this.run("UPDATE member SET position=0 WHERE room_id=? AND position=?", room.id, old);
+        this.run("UPDATE member SET position=?, live=0 WHERE room_id=? AND position=-1", old, room.id);
+        this.run("UPDATE room SET host_spectates=0 WHERE id=?", room.id);
+        // Keep the current holder seat pointed at the same member across the
+        // swap. A sleeping seat has no holder; keep it on the host seat.
+        const current = this.room(room.id);
+        if (current.phase === "sleeping") {
+          this.run("UPDATE room SET position=0 WHERE id=?", room.id);
+        } else if (current.position === 0) this.run("UPDATE room SET position=? WHERE id=?", old, room.id);
+        else if (current.position === old) this.run("UPDATE room SET position=0 WHERE id=?", room.id);
+      } else {
+        this.append(room.id, room.turn, "closed", member.name);
+        this.enter(room, "closed", 0, 0, "owner_closed");
+        this.run("UPDATE member SET live=0 WHERE room_id=?", room.id);
+      }
+    }
+    // A room must not keep waiting for a member who just left, even across a pause.
+    const priorWaiting = room.phase === "waiting"
+      || (room.phase === "paused" && (JSON.parse(room.paused_from ?? '{"phase":"discussion"}').phase === "waiting"));
+    if (priorWaiting && room.blocked_sessions !== null) {
+      const blocked = JSON.parse(room.blocked_sessions).filter((session) => session !== member.session_id);
+      if (blocked.length === 0) {
+        if (room.phase === "waiting") {
+          const pool = this.rotatingPool(room);
+          const index = pool.findIndex((candidate) => candidate.position >= room.position);
+          const next = (index >= 0 ? pool[index] : pool[0])?.position ?? 0;
+          this.resumeRotation(room, next);
+          room = this.room(room.id);
+        } else {
+          this.run("UPDATE room SET paused_from=?, blocked_sessions=NULL WHERE id=?",
+            JSON.stringify({ phase: "discussion", reason: null }), room.id);
+        }
+      } else {
+        this.run("UPDATE room SET blocked_sessions=?, wake_at=? WHERE id=?",
+          JSON.stringify(blocked), this.now(), room.id);
+      }
+    }
+    // Defense in depth: an empty room closes itself.
+    if (room.phase !== "closed") {
+      const { remaining } = this.get("SELECT COUNT(*) AS remaining FROM member WHERE room_id=? AND live=1", room.id);
+      if (remaining === 0) {
+        this.append(room.id, room.turn, "closed", member.name);
+        this.enter(room, "closed", 0, 0, "owner_closed");
+        room = this.room(room.id);
+      }
+    }
+    // A room's seat must always point at a seated member, or the scheduler
+    // finds nothing to run even when the wait can resolve.
+    let currentRoom = this.room(room.id);
+    if (currentRoom.phase === "waiting" || activePhase(currentRoom.phase)) {
+      const seated = this.members(currentRoom.id).some((candidate) =>
+        candidate.position === currentRoom.position && candidate.live === 1);
+      if (!seated) {
+        const pool = this.rotatingPool(currentRoom);
+        const index = pool.findIndex((candidate) => candidate.position >= currentRoom.position);
+        const next = (index >= 0 ? pool[index] : pool[0])?.position ?? 0;
+        this.run("UPDATE room SET position=? WHERE id=?", next, currentRoom.id);
+      }
+    }
+    // A single remaining rotating member has nobody to rotate with: park the
+    // room asleep instead of spinning a one-person discussion or waiting
+    // forever.
+    currentRoom = this.room(room.id);
+    if ((currentRoom.phase === "discussion" || currentRoom.phase === "waiting")
+      && this.undermanned(currentRoom)) {
+      this.sleep(currentRoom, "last_member");
+      currentRoom = this.room(room.id);
+    }
+    return currentRoom;
   }
 
   prune(id, { dryRun = false } = {}) {
@@ -1527,20 +1536,22 @@ class Bus {
         return false;
       }
       if (now - member.unavailable_since < unavailableGraceMs) return false;
-      // Past the grace period and still blocking the same waiting turn: leave.
-      this.run("UPDATE member SET live=0 WHERE room_id=? AND position=?",
-        member.room_id, member.position);
-      this.append(room.id, room.turn, "left", member.name);
-      this.advance(room, "left");
+      // Past the grace period and still blocking the same waiting turn: run
+      // the full departure transition, identical to an explicit leave (host
+      // handover, wait-list filtering, seat repair, undermanned parking).
+      this.departSeat(room, member);
       return true;
     });
   }
 
-  // The session is reachable again: its absence timer starts over.
-  clearUnavailable(session) {
+  // The session is reachable again: its absence timer starts over. A stale
+  // snapshot (older than the shared execution record) never resets it, or a
+  // delayed idle probe would wipe a newer absence already being timed.
+  clearUnavailable(session, snapshotSince) {
     return this.write(() => {
       const member = this.get("SELECT * FROM member WHERE session_id=? AND live=1", session);
       if (!member || member.unavailable_since === 0) return;
+      if (snapshotSince !== undefined && snapshotSince < member.last_execution) return;
       this.run("UPDATE member SET unavailable_since=0 WHERE room_id=? AND position=?",
         member.room_id, member.position);
     });

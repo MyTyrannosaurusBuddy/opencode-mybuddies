@@ -8,7 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { openBus, projectDirectory } from "../src/store.js";
+import { openBus, projectDirectory, unavailableGraceMs } from "../src/store.js";
 import { createRuntime, wakeText } from "../src/runtime.js";
 import { v2Host } from "../src/index.js";
 
@@ -4913,4 +4913,65 @@ test("the round-limit notice says the budget ran out, not convergence", async (t
   assert.equal(bus.room(room).phase, "sleeping");
   assert.equal(bus.room(room).reason, "round_limit");
   assert.ok(notified.every((entry) => /budget|round limit|exhausted/iu.test(entry.text)), JSON.stringify(notified));
+});
+
+test("an expired-unavailable host departure hands hosting over", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  assert.equal(speak(bus, "B", "Point B").holder, "C");
+  bus.dispatch(room, 3, "busy");
+  const unavailableTurn = bus.room(room).turn;
+  bus.dispatch(room, unavailableTurn, "unavailable");
+  bus.dispatch(room, bus.room(room).turn, "idle");
+  assert.equal(bus.room(room).phase, "waiting");
+  assert.ok(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='A'", room).u > 0);
+  fx.advance(unavailableGraceMs + 1_000);
+  const runtime = createRuntime(bus, {
+    state: async () => ({ state: "unavailable" }),
+  });
+  await runtime.tick();
+  assert.equal(bus.hasLiveMembership("A"), false);
+  // The host seat moved to B, so B can close the room.
+  const result = bus.archive("B", room);
+  assert.equal(result.phase, "closed");
+});
+
+test("a stale idle snapshot never resets a newer absence", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  bus.dispatch(room, 2, "unavailable");
+  bus.dispatch(room, 3, "idle");
+  assert.ok(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u > 0);
+  // The shared record already saw execution 900; a delayed idle(500) probe
+  // must not wipe the absence timer being measured.
+  bus.recordExecution("B", 900);
+  bus.clearUnavailable("B", 500);
+  assert.ok(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u > 0);
+  // A snapshot at least as fresh as the record resets it.
+  bus.clearUnavailable("B", 900);
+  assert.equal(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u, 0);
+});
+
+test("a convergence notice skips a member who left meanwhile", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  const notified = [];
+  const runtime = createRuntime(bus, {
+    resumelessNotify: true,
+    state: async () => ({ state: "idle" }),
+    wake: async () => {},
+    notify: async (id, text, description, options) => { notified.push({ id, text }); },
+  });
+  speak(bus, "A", "Opening");
+  readAll(bus, "B");
+  bus.pass("B", { room, turn: 2, outcome: "ignore_me" });
+  // B leaves the sleeping room before the notice sweep runs.
+  bus.leave("B", room);
+  await runtime.tick();
+  assert.deepEqual(notified.map((entry) => entry.id), ["A"]);
 });

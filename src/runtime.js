@@ -500,6 +500,12 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
           .update(`opencode-mybuddies:converged:${room.id}:${room.turn}:${member.session_id}`)
           .digest("hex").slice(0, 32)}`;
         try {
+          // Re-validate the recipient before sending: a member who left (and
+          // possibly opened a new room) while a previous notice was in flight
+          // must not receive the old room's notice.
+          const seated = bus.members(room.id).find((entry) =>
+            entry.session_id === member.session_id && entry.live === 1);
+          if (!seated) continue;
           await host.notify(member.session_id, text, "MyBuddies · Discussion asleep",
             { messageId, notice: "asleep" });
           convergedNotified.add(key);
@@ -624,8 +630,9 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
         return;
       }
       if (!stopped && (state === "idle" || state === "busy")) {
-        // Reachable again, idle or mid-work: the absence timer starts over.
-        bus.clearUnavailable(member.session_id);
+        // Reachable again, idle or mid-work: the absence timer starts over —
+        // but only on a snapshot at least as fresh as the shared record.
+        bus.clearUnavailable(member.session_id, lastExecution);
       }
       // Only a truly idle member releases the wait: unavailable, archived and
       // user-interrupted members keep blocking at the low probe rate instead of
