@@ -241,13 +241,12 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
   const waiting = new Map();
   const parkedSessions = new Set();
   const settledWhileParked = new Set();
-  // Convergences already announced this process (room:turn:session keys):
-  // repeats across ticks are skipped, and a restart resending them is harmless
-  // because the message id is stable and the host dedupes it.
+  // Convergences already announced this process (room:turn:session:reason
+  // keys): repeats across ticks are skipped, and a restart resending them is
+  // harmless because the message id is stable and the host dedupes it. The
+  // reason rides in the key so a room re-parked as undermanned after a
+  // convergence notice still gets its distinct update.
   const convergedNotified = new Set();
-  // Per-session probe sequence numbers, shared across ticks: they make every
-  // probe result orderable so the store can reject delayed ones.
-  const hostProbeSeq = new Map();
   // The newest real execution start each session's host snapshot has shown
   // (busy or idle, monotonic): an interrupt naming an older execution is a
   // delayed leftover and is ignored, even when its event arrives before the
@@ -490,18 +489,22 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
         : room.reason === "round_limit"
           ? "The discussion's round budget ran out and it is asleep. No reply needed — whenever you have something new, just speak to wake the room."
           : room.reason === "last_member"
-            ? "The discussion is asleep because too few members remain. No reply needed — the last member can leave to close the room, or speak to keep it alive."
+            ? "The discussion is asleep because too few members remain. No reply needed — the remaining member can mybuddies_leave to close the room, or the host can mybuddies_close."
             : null;
       if (text === null) continue;
       for (const member of bus.members(room.id).filter((entry) => entry.live === 1)) {
-        const key = `${room.id}:${room.turn}:${member.session_id}`;
+        const key = `${room.id}:${room.turn}:${member.session_id}:${room.reason}`;
         if (convergedNotified.has(key)) continue;
-        // The room may have woken up since the sweep started: re-validate the
-        // phase and turn before describing it as asleep.
+        // The room may have woken up or re-parked since the sweep started:
+        // re-validate the phase, turn and reason before describing it.
         const current = bus.sleepingRooms().find((entry) => entry.id === room.id);
-        if (!current || current.turn !== room.turn) break;
+        if (!current || current.turn !== room.turn || current.reason !== room.reason) break;
+        // Convergence notices keep their established id so an upgrade never
+        // resends them; the undermanned update gets its own id so it is
+        // always delivered as a distinct notice.
+        const prefix = room.reason === "last_member" ? "undermanned" : "asleep";
         const messageId = `msg_${createHash("sha256")
-          .update(`opencode-mybuddies:asleep:${room.id}:${room.turn}:${member.session_id}`)
+          .update(`opencode-mybuddies:${prefix}:${room.id}:${room.turn}:${member.session_id}`)
           .digest("hex").slice(0, 32)}`;
         try {
           // Re-validate the recipient before sending: a member who left (and
@@ -587,11 +590,10 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
     const now = bus.now();
     const members = bus.parkedMembers(task.id, task.turn).filter((member) => member.busy_until <= now);
     await Promise.allSettled(members.map(async (member) => {
-      // Each probe claims a sequence number in the bus's shared monotonic
-      // clock (bumped locally when the clock does not move): delayed results
-      // are rejected by the store before they can touch newer state.
-      const probeAt = Math.max(bus.now(), (hostProbeSeq.get(member.session_id) ?? 0) + 1);
-      hostProbeSeq.set(member.session_id, probeAt);
+      // The probe claims its sequence from the store before the host is
+      // asked: SQLite hands out a cross-instance monotonic order, so a
+      // delayed response is rejected before it can touch newer state.
+      const probeSeq = bus.claimProbeSeq();
       const { state, lastExecution } = await host.state(member.session_id);
       if (lastExecution !== undefined) {
         hostExecutions.set(member.session_id, Math.max(lastExecution, hostExecutions.get(member.session_id) ?? 0));
@@ -601,39 +603,13 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
       // session while the plugin was away: lift the stale stop first, so the
       // wait can release on the very next recheck.
       if (bus.reconcileStop(member.session_id, lastExecution)) arm(bus.now());
-      // The probe result is submitted through the single transactional entry:
-      // a response from another room or turn, or older than the newest
-      // accepted probe, changes nothing.
-      bus.submitProbe(member.session_id, task.id, task.turn, probeAt, state, lastExecution);
-      if (state === "deleted" && !stopped && bus.hasLiveMembership(member.session_id)) {
-        try {
-          bus.leave(member.session_id, task.id);
-          // The undermanned sleep notice is delivered by the convergence
-          // sweep, which covers every departure source under one stable id.
-        } catch (error) {
-          log("MyBuddies deleted-seat departure:", error);
-        }
-        arm(bus.now());
-        return;
-      }
-      // A session outside this project blocks the wait only during its grace
-      // period; past it, the departure is re-validated and executed in one
-      // transaction so a return confirmed elsewhere can never be undone.
-      if (!stopped && (state === "unavailable" || state === "archived")) {
-        if (bus.leaveExpiredUnavailable(task.id, task.turn, member.session_id)) {
-          arm(bus.now());
-        }
-        return;
-      }
-      // Only a truly idle member releases the wait: unavailable, archived and
-      // user-interrupted members keep blocking at the low probe rate instead of
-      // spinning or waking a session the user just stopped. The snapshot's
-      // execution time rides along so a stale idle snapshot cannot release a
-      // wait the newer execution still owns.
-      if (!stopped && state === "idle"
-        && bus.recheckParked(task.id, task.turn, member.session_id, lastExecution)) {
-        arm(bus.now());
-      }
+      // The result is submitted through the single transactional entry that
+      // validates the order, the absence record, the wait release and the
+      // expired-unavailable departure together: a rejected (delayed) probe
+      // changes nothing at all, not even the wait.
+      const result = bus.applyProbe(member.session_id, task.id, task.turn, probeSeq,
+        stopped ? null : state, lastExecution);
+      if (result.accepted && (result.departed || result.released)) arm(bus.now());
     }));
     if (!stopped) bus.recheckParked(task.id, task.turn);
   }

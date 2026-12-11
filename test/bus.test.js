@@ -4709,7 +4709,7 @@ test("a v16 database upgrades to v20 and keeps its data", async (t) => {
     legacy.close();
   }
   const migrated = await fx.open();
-  assert.equal(migrated.get("PRAGMA user_version").user_version, 22);
+  assert.equal(migrated.get("PRAGMA user_version").user_version, 23);
   const columns = migrated.all("PRAGMA table_info(member)").map((column) => column.name);
   for (const column of ["round_since", "steer_attempt", "last_execution", "interrupted_execution"]) {
     assert.ok(columns.includes(column), column);
@@ -4886,7 +4886,9 @@ test("the expired-unavailable departure re-validates the room state in one trans
   // expired.
   assert.equal(bus.recheckParked(room, staleTurn, "B"), true);
   assert.equal(bus.room(room).phase, "discussion");
-  assert.equal(bus.leaveExpiredUnavailable(room, staleTurn, "B"), false);
+  // The stale departure arrives through the probe entry after the room moved
+  // on: it must not go through even though the absence record looks expired.
+  assert.equal(bus.applyProbe("B", room, staleTurn, 900, "unavailable").departed, false);
   assert.equal(bus.hasLiveMembership("B"), true);
 });
 
@@ -4961,14 +4963,15 @@ test("a stale idle snapshot never resets a newer absence", async (t) => {
   assert.equal(speak(bus, "A", "Opening").holder, "B");
   bus.dispatch(room, 2, "unavailable");
   bus.dispatch(room, 3, "idle");
+  const turn = bus.room(room).turn;
   assert.ok(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u > 0);
   // The shared record already saw execution 900; a delayed idle(500) probe
   // must not wipe the absence timer being measured.
   bus.recordExecution("B", 900);
-  bus.clearUnavailable("B", 500);
+  bus.applyProbe("B", room, turn, 500, "idle", 500);
   assert.ok(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u > 0);
   // A snapshot at least as fresh as the record resets it.
-  bus.clearUnavailable("B", 900);
+  bus.applyProbe("B", room, turn, 600, "idle", 900);
   assert.equal(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u, 0);
 });
 
@@ -5000,10 +5003,10 @@ test("a delayed probe from an old room cannot clear the new room's absence", asy
   bus.leave("B", first.room);
   const second = bus.start({ members: roster(["B", "C"]), topic: "T", maxRounds: 4, turnMs: 10_000 });
   // The new room confirms B unavailable and starts the timer.
-  assert.equal(bus.submitProbe("B", second.room, 1, 100, "unavailable"), true);
+  assert.equal(bus.applyProbe("B", second.room, 1, 100, "unavailable").accepted, true);
   assert.ok(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", second.room).u > 0);
   // The old room's delayed idle probe arrives afterwards: it must not clear it.
-  assert.equal(bus.submitProbe("B", first.room, 2, 90, "idle"), false);
+  assert.equal(bus.applyProbe("B", first.room, 2, 90, "idle").accepted, false);
   assert.ok(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", second.room).u > 0);
 });
 
@@ -5018,10 +5021,130 @@ test("a delayed idle probe cannot undo a newer unavailability in the same turn",
   assert.ok(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u > 0);
   // A newer probe confirmed unavailable first, then a delayed idle arrives:
   // the absence must stay.
-  assert.equal(bus.submitProbe("B", room, turn, 500, "unavailable"), true);
-  assert.equal(bus.submitProbe("B", room, turn, 400, "idle"), false);
+  assert.equal(bus.applyProbe("B", room, turn, 500, "unavailable").accepted, true);
+  assert.equal(bus.applyProbe("B", room, turn, 400, "idle").accepted, false);
   assert.ok(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u > 0);
   // A fresher idle still clears it.
-  assert.equal(bus.submitProbe("B", room, turn, 600, "idle"), true);
+  assert.equal(bus.applyProbe("B", room, turn, 600, "idle").accepted, true);
   assert.equal(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u, 0);
+});
+
+test("a delayed idle probe cannot release a wait the newer unavailable probe owns", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  bus.dispatch(room, 2, "unavailable");
+  bus.dispatch(room, 3, "busy");
+  bus.dispatch(room, 4, "busy");
+  assert.equal(bus.room(room).phase, "waiting");
+  const timer = () => bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u;
+  assert.ok(timer() > 0);
+  // The waiting task probes on its own schedule: step past its ready time.
+  fx.advance(300);
+  // Two runtime instances probe the same parked member concurrently. The
+  // first probe (idle) starts first but its host response is held back; the
+  // second (unavailable) starts later and commits first.
+  let idleResolve;
+  let idleStartedResolve;
+  const idleStarted = new Promise((resolve) => { idleStartedResolve = resolve; });
+  const slowIdle = createRuntime(bus, {
+    state: async (id) => {
+      if (id !== "B") return { state: "busy" };
+      idleStartedResolve();
+      return new Promise((resolve) => { idleResolve = () => resolve({ state: "idle" }); });
+    },
+  });
+  const fastUnavailable = createRuntime(bus, {
+    state: async (id) => {
+      if (id !== "B") return { state: "busy" };
+      await idleStarted;
+      return { state: "unavailable" };
+    },
+  });
+  const p1 = slowIdle.tick();
+  const p2 = fastUnavailable.tick();
+  await idleStarted;
+  await p2;
+  // The delayed idle response arrives afterwards: it must change nothing —
+  // neither the absence record nor the wait.
+  idleResolve();
+  await p1;
+  assert.equal(bus.room(room).phase, "waiting");
+  assert.ok(timer() > 0);
+});
+
+test("a delayed unavailable probe cannot restart an absence the newer busy probe cleared", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  bus.dispatch(room, 2, "unavailable");
+  bus.dispatch(room, 3, "busy");
+  bus.dispatch(room, 4, "busy");
+  assert.equal(bus.room(room).phase, "waiting");
+  const timer = () => bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u;
+  assert.ok(timer() > 0);
+  // The waiting task probes on its own schedule: step past its ready time.
+  fx.advance(300);
+  // The older probe says unavailable (held back); the newer probe says busy
+  // and commits first, clearing the absence. The delayed unavailable must
+  // not restart the timer.
+  let unavailResolve;
+  let unavailStartedResolve;
+  const unavailStarted = new Promise((resolve) => { unavailStartedResolve = resolve; });
+  const slowUnavailable = createRuntime(bus, {
+    state: async (id) => {
+      if (id !== "B") return { state: "busy" };
+      unavailStartedResolve();
+      return new Promise((resolve) => { unavailResolve = () => resolve({ state: "unavailable" }); });
+    },
+  });
+  const fastBusy = createRuntime(bus, {
+    state: async (id) => {
+      if (id !== "B") return { state: "busy" };
+      await unavailStarted;
+      return { state: "busy" };
+    },
+  });
+  const p1 = slowUnavailable.tick();
+  const p2 = fastBusy.tick();
+  await unavailStarted;
+  await p2;
+  assert.equal(timer(), 0);
+  unavailResolve();
+  await p1;
+  assert.equal(timer(), 0);
+  assert.equal(bus.room(room).phase, "waiting");
+});
+
+test("a converged room notifies again when it drops to the last member", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  const notified = [];
+  const runtime = createRuntime(bus, {
+    resumelessNotify: true,
+    state: async () => ({ state: "idle" }),
+    wake: async () => {},
+    notify: async (id, text, description, options) => {
+      notified.push({ id, text, messageId: options?.messageId });
+    },
+  });
+  speak(bus, "A", "Opening");
+  readAll(bus, "B");
+  bus.pass("B", { room, turn: 2, outcome: "ignore_me" });
+  await runtime.tick();
+  // Both members received the convergence notice.
+  assert.deepEqual(notified.map((entry) => entry.id).sort(), ["A", "B"]);
+  const convergedId = notified.find((entry) => entry.id === "A").messageId;
+  // B leaves: the sleeping room drops below two members and the remaining
+  // member gets a distinct undermanned notice.
+  bus.leave("B", room);
+  assert.equal(bus.room(room).reason, "last_member");
+  await runtime.tick();
+  const forA = notified.filter((entry) => entry.id === "A");
+  assert.equal(forA.length, 2);
+  assert.notEqual(forA[1].messageId, convergedId);
+  assert.match(forA[1].text, /mybuddies_leave/);
 });

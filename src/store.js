@@ -8,7 +8,7 @@ export const limits = { members: 8, topic: 4000, speech: 6000, page: 3 };
 // users or models choosing a budget. This just stops an endless loop burning
 // tokens if nobody ever converges.
 export const maxRoundsFuse = 1000;
-export const schemaVersion = 22;
+export const schemaVersion = 23;
 const inspectedKinds = "'topic','speech'";
 const wakeLeaseMs = 8_000;
 const speakerGraceMs = 1_200;
@@ -187,6 +187,7 @@ class Bus {
           delivered_at INTEGER
         );
         CREATE INDEX invitation_pending ON invitation(state, to_session);
+        CREATE TABLE probe_seq (seq INTEGER PRIMARY KEY AUTOINCREMENT);
         PRAGMA user_version=${schemaVersion};
       `);
         // The fresh DDL already carries every released column and lands on the
@@ -266,6 +267,14 @@ class Bus {
           this.db.exec("ALTER TABLE member ADD COLUMN probe_at INTEGER NOT NULL DEFAULT 0");
         }
         this.db.exec("PRAGMA user_version=22");
+      }
+      if (schema < 23) {
+        // Probe ordering across instances: every probe claims its sequence
+        // from this table when it starts, so a delayed response can be
+        // rejected before it touches newer state. AUTOINCREMENT keeps the
+        // numbers monotonic even across restarts.
+        this.db.exec("CREATE TABLE IF NOT EXISTS probe_seq (seq INTEGER PRIMARY KEY AUTOINCREMENT)");
+        this.db.exec("PRAGMA user_version=23");
       }
   }
 
@@ -1162,10 +1171,12 @@ class Bus {
     }
     // A single remaining rotating member has nobody to rotate with: park the
     // room asleep instead of spinning a one-person discussion or waiting
-    // forever.
+    // forever. A sleeping room that loses enough members re-parks under
+    // last_member so the remaining member gets the updated (distinct) notice.
     currentRoom = this.room(room.id);
-    if ((currentRoom.phase === "discussion" || currentRoom.phase === "waiting")
-      && this.undermanned(currentRoom)) {
+    if (this.undermanned(currentRoom)
+      && (currentRoom.phase === "discussion" || currentRoom.phase === "waiting"
+        || (currentRoom.phase === "sleeping" && currentRoom.reason !== "last_member"))) {
       this.sleep(currentRoom, "last_member");
       currentRoom = this.room(room.id);
     }
@@ -1527,75 +1538,83 @@ class Bus {
     });
   }
 
-  // Records the absence of a session that no longer belongs to this project
-  // and, once the grace period has passed, departs it atomically. The room,
-  // turn, phase and blocked membership are all re-validated inside the same
-  // transaction: another instance having confirmed the member's return (or
-  // the room having moved on) voids the departure entirely.
-  leaveExpiredUnavailable(id, turn, session) {
-    return this.write(() => {
-      const member = this.get("SELECT * FROM member WHERE session_id=? AND live=1", session);
-      if (!member || member.room_id !== id) return false;
-      const room = this.room(id);
-      if (room.phase !== "waiting" || room.turn !== turn) return false;
-      const blocked = new Set(JSON.parse(room.blocked_sessions ?? "[]"));
-      if (!blocked.has(member.session_id)) return false;
-      const now = this.now();
-      if (member.unavailable_since === 0) {
-        this.run("UPDATE member SET unavailable_since=? WHERE room_id=? AND position=?",
-          now, member.room_id, member.position);
-        return false;
-      }
-      if (now - member.unavailable_since < unavailableGraceMs) return false;
-      // Past the grace period and still blocking the same waiting turn: run
-      // the full departure transition, identical to an explicit leave (host
-      // handover, wait-list filtering, seat repair, undermanned parking).
-      this.departSeat(room, member);
-      return true;
-    });
+  // Every probe claims its sequence from this table when it starts: SQLite
+  // hands out a cross-instance monotonic order (write transactions serialize),
+  // so two instances probing in the same millisecond can never tie. The
+  // response submits under the same sequence and is rejected if a newer
+  // probe has already been accepted.
+  claimProbeSeq() {
+    return this.write(() => this.run("INSERT INTO probe_seq DEFAULT VALUES").lastInsertRowid);
   }
 
-  // The single entry point for probe results: the room, turn and seat are
-  // re-validated, a delayed result (older than the newest accepted probe, in
-  // the bus's shared monotonic clock) is rejected across instances, and only
-  // a fresh result may change the absence state. Unavailable starts the
-  // absence timer; idle/busy clears it when the snapshot is at least as fresh
-  // as the shared execution record.
-  submitProbe(session, roomId, turn, probeAt, state, lastExecution) {
+  // The single transactional entry point for probe results: the seat, room
+  // and turn are re-validated, a delayed response (older than the newest
+  // accepted probe) is rejected outright, and only an accepted result may
+  // change anything — the absence record, the wait release and the
+  // expired-unavailable departure all commit inside this one transaction.
+  // Returns what happened so the runtime can re-arm the scheduler only when
+  // the room actually moved.
+  applyProbe(session, roomId, turn, probeSeq, state, lastExecution) {
+    const rejected = { accepted: false, departed: false, released: false };
     return this.write(() => {
       const member = this.get("SELECT * FROM member WHERE session_id=? AND live=1", session);
-      if (!member || member.room_id !== roomId) return false;
+      if (!member || member.room_id !== roomId) return rejected;
       const room = this.room(roomId);
-      if (room.turn !== turn) return false;
-      if (!(probeAt > member.probe_at)) return false;
+      if (room.turn !== turn) return rejected;
+      if (!(probeSeq > member.probe_at)) return rejected;
       this.run("UPDATE member SET probe_at=? WHERE room_id=? AND position=?",
-        probeAt, member.room_id, member.position);
+        probeSeq, member.room_id, member.position);
+      if (state === "deleted") {
+        // The session is gone: run the full departure transition (host
+        // handover, wait-list filtering, seat repair, undermanned parking),
+        // identical to an explicit leave.
+        this.departSeat(room, member);
+        return { accepted: true, departed: true, released: false };
+      }
       if (state === "unavailable" || state === "archived") {
+        // A session outside this project blocks the wait only during its
+        // grace period; past it, the departure is re-validated and executed
+        // in this same transaction so a return confirmed elsewhere can
+        // never be undone.
         if (member.unavailable_since === 0) {
           this.run("UPDATE member SET unavailable_since=? WHERE room_id=? AND position=?",
             this.now(), member.room_id, member.position);
+          return { accepted: true, departed: false, released: false };
         }
-      } else if (state === "idle" || state === "busy") {
+        const blocked = new Set(JSON.parse(room.blocked_sessions ?? "[]"));
+        if (room.phase === "waiting" && blocked.has(member.session_id)
+          && this.now() - member.unavailable_since >= unavailableGraceMs) {
+          this.departSeat(room, member);
+          return { accepted: true, departed: true, released: false };
+        }
+        return { accepted: true, departed: false, released: false };
+      }
+      if (state === "idle" || state === "busy") {
+        // Reachable again, idle or mid-work: the absence timer starts over —
+        // but only on a snapshot at least as fresh as the shared execution
+        // record, so a stale idle response cannot wipe a newer absence.
         if (member.unavailable_since > 0
           && !(lastExecution !== undefined && lastExecution < member.last_execution)) {
           this.run("UPDATE member SET unavailable_since=0 WHERE room_id=? AND position=?",
             member.room_id, member.position);
         }
+        if (state === "busy") return { accepted: true, departed: false, released: false };
+        // Only a truly idle member releases the wait: unavailable, archived
+        // and user-interrupted members keep blocking at the low probe rate
+        // instead of spinning or waking a session the user just stopped.
+        const blocked = new Set(JSON.parse(room.blocked_sessions ?? "[]"));
+        const ready = room.phase === "waiting" && blocked.has(member.session_id)
+          && member.busy_until <= this.now() && member.interrupted_since === 0
+          && !(lastExecution !== undefined && lastExecution < member.last_execution);
+        if (ready) {
+          this.append(room.id, room.turn, "resumed", member.name, "participant_available");
+          this.resumeRotation(room, room.position);
+          return { accepted: true, departed: false, released: true };
+        }
+        return { accepted: true, departed: false, released: false };
       }
-      return true;
-    });
-  }
-
-  // The session is reachable again: its absence timer starts over. A stale
-  // snapshot (older than the shared execution record) never resets it, or a
-  // delayed idle probe would wipe a newer absence already being timed.
-  clearUnavailable(session, snapshotSince) {
-    return this.write(() => {
-      const member = this.get("SELECT * FROM member WHERE session_id=? AND live=1", session);
-      if (!member || member.unavailable_since === 0) return;
-      if (snapshotSince !== undefined && snapshotSince < member.last_execution) return;
-      this.run("UPDATE member SET unavailable_since=0 WHERE room_id=? AND position=?",
-        member.room_id, member.position);
+      // Stopped probes and unknown states change nothing.
+      return { accepted: true, departed: false, released: false };
     });
   }
 
