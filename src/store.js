@@ -8,7 +8,7 @@ export const limits = { members: 8, topic: 4000, speech: 6000, page: 3 };
 // users or models choosing a budget. This just stops an endless loop burning
 // tokens if nobody ever converges.
 export const maxRoundsFuse = 1000;
-export const schemaVersion = 24;
+export const schemaVersion = 25;
 const inspectedKinds = "'topic','speech'";
 const wakeLeaseMs = 8_000;
 const speakerGraceMs = 1_200;
@@ -154,6 +154,7 @@ class Bus {
           interrupted_execution INTEGER NOT NULL DEFAULT 0,
           last_execution INTEGER NOT NULL DEFAULT 0, steer_attempt INTEGER NOT NULL DEFAULT 0,
           unavailable_since INTEGER NOT NULL DEFAULT 0, probe_at INTEGER NOT NULL DEFAULT 0,
+          probe_seq_at INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY (room_id, position), UNIQUE (room_id, session_id), UNIQUE (room_id, name)
         );
         CREATE UNIQUE INDEX member_active_session ON member(session_id) WHERE live = 1;
@@ -290,6 +291,21 @@ class Bus {
         this.db.exec("CREATE TABLE probe_seq (seq INTEGER NOT NULL)");
         this.run("INSERT INTO probe_seq (seq) VALUES (?)", Math.max(issuedTop, acceptedTop));
         this.db.exec("PRAGMA user_version=24");
+      }
+      if (schema < 25) {
+        // An older instance's in-flight probe can commit its millisecond
+        // timestamp into member.probe_at only after this migration has run,
+        // pushing the legacy watermark far above the counter and stalling the
+        // upgraded room for hours. New probes compare only against a
+        // dedicated sequence field, imported once from the counter here; the
+        // legacy probe_at is never read or written again.
+        const memberCols = this.all("PRAGMA table_info(member)").map((column) => column.name);
+        if (!memberCols.includes("probe_seq_at")) {
+          this.db.exec("ALTER TABLE member ADD COLUMN probe_seq_at INTEGER NOT NULL DEFAULT 0");
+        }
+        const { seq } = this.get("SELECT seq FROM probe_seq");
+        this.run("UPDATE member SET probe_seq_at=?", seq);
+        this.db.exec("PRAGMA user_version=25");
       }
   }
 
@@ -1576,8 +1592,8 @@ class Bus {
       if (!member || member.room_id !== roomId) return rejected;
       const room = this.room(roomId);
       if (room.turn !== turn) return rejected;
-      if (!(probeSeq > member.probe_at)) return rejected;
-      this.run("UPDATE member SET probe_at=? WHERE room_id=? AND position=?",
+      if (!(probeSeq > member.probe_seq_at)) return rejected;
+      this.run("UPDATE member SET probe_seq_at=? WHERE room_id=? AND position=?",
         probeSeq, member.room_id, member.position);
       if (state === "deleted") {
         // The session is gone: run the full departure transition (host

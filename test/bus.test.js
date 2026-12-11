@@ -4709,7 +4709,7 @@ test("a v16 database upgrades to v20 and keeps its data", async (t) => {
     legacy.close();
   }
   const migrated = await fx.open();
-  assert.equal(migrated.get("PRAGMA user_version").user_version, 24);
+  assert.equal(migrated.get("PRAGMA user_version").user_version, 25);
   const columns = migrated.all("PRAGMA table_info(member)").map((column) => column.name);
   for (const column of ["round_since", "steer_attempt", "last_execution", "interrupted_execution"]) {
     assert.ok(columns.includes(column), column);
@@ -5168,7 +5168,7 @@ test("upgrading from v22 continues the probe sequence above the old watermark", 
   // The upgrade must rebuild a counter above the old watermark and keep the
   // absence timer: the first probe after upgrading advances the room.
   const upgraded = await fx.open();
-  assert.equal(upgraded.get("PRAGMA user_version").user_version, 24);
+  assert.equal(upgraded.get("PRAGMA user_version").user_version, 25);
   assert.ok(upgraded.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u > 0);
   const seq = upgraded.claimProbeSeq();
   assert.ok(seq > watermark, `${seq} vs ${watermark}`);
@@ -5222,4 +5222,31 @@ test("the undermanned notice tells a spectating host and the last peer their rea
   await runtime.tick();
   const plainNote = notified.filter((entry) => entry.id === "A").at(-1);
   assert.match(plainNote.text, /mybuddies_leave to close the room/);
+});
+
+test("an in-flight probe from an older instance cannot stall the upgraded room", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  // A v22-shaped database: a waiting room with a timed absence, upgraded in
+  // place while an older instance still has a probe in flight.
+  const { room } = start(bus, ["A", "B"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  bus.dispatch(room, 2, "unavailable");
+  bus.dispatch(room, 3, "idle");
+  assert.equal(bus.room(room).phase, "waiting");
+  const watermark = 1_753_123_456_789;
+  bus.run("UPDATE member SET probe_at=? WHERE room_id=? AND name='B'", watermark, room);
+  assert.ok(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u > 0);
+  bus.db.exec("DROP TABLE probe_seq");
+  bus.db.exec("PRAGMA user_version=22");
+  bus.close();
+  const upgraded = await fx.open();
+  // The older instance's delayed response lands after the migration and
+  // writes its millisecond timestamp into the legacy field only.
+  upgraded.run("UPDATE member SET probe_at=? WHERE room_id=? AND name='B'", watermark + 5_000, room);
+  // The first effective probe of the new build must still advance the room.
+  const seq = upgraded.claimProbeSeq();
+  const turn = upgraded.room(room).turn;
+  assert.equal(upgraded.applyProbe("B", room, turn, seq, "idle").accepted, true);
+  assert.equal(upgraded.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u, 0);
 });
