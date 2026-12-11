@@ -478,32 +478,37 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
     return `${invitation.from_name} wants to discuss with you: ${invitation.topic.slice(0, 200)} (You are now free; you can open a room and respond at any time.)`;
   }
 
-  const convergedNoticeId = (roomId, turn) => `msg_${createHash("sha256")
-    .update(`opencode-mybuddies:converged:${roomId}:${turn}`).digest("hex").slice(0, 32)}`;
-
-  // Convergence is the one state change that otherwise stays silent: tell
-  // every seated member the room is asleep and can be woken by speaking, so
-  // nobody waits for a reply the room will never deliver. OpenCode 1 hosts
-  // cannot deliver a bodyless notice, so they are skipped.
+  // A convergence notice goes to each member under a per-recipient id (the
+  // host requires ids unique across sessions), only successes are remembered,
+  // and the room is re-validated before every send so a notice never
+  // describes a state that already moved on.
   async function announceConvergences() {
     if (!host.resumelessNotify || !host.notify) return;
     for (const room of bus.sleepingRooms()) {
       if (!["all_ignored", "round_limit"].includes(room.reason)) continue;
-      const key = `${room.id}:${room.turn}`;
-      if (convergedNotified.has(key)) continue;
-      convergedNotified.add(key);
-      const messageId = convergedNoticeId(room.id, room.turn);
-      await Promise.allSettled(bus.members(room.id).filter((member) => member.live === 1).map(async (member) => {
+      const text = room.reason === "all_ignored"
+        ? "The discussion has converged and is asleep. No reply needed — whenever you have something new, just speak to wake the room."
+        : "The discussion's round budget ran out and it is asleep. No reply needed — whenever you have something new, just speak to wake the room.";
+      for (const member of bus.members(room.id).filter((entry) => entry.live === 1)) {
+        const key = `${room.id}:${room.turn}:${member.session_id}`;
+        if (convergedNotified.has(key)) continue;
+        // The room may have woken up since the sweep started: re-validate the
+        // phase and turn before describing it as asleep.
+        const current = bus.sleepingRooms().find((entry) => entry.id === room.id);
+        if (!current || current.turn !== room.turn) break;
+        const messageId = `msg_${createHash("sha256")
+          .update(`opencode-mybuddies:converged:${room.id}:${room.turn}:${member.session_id}`)
+          .digest("hex").slice(0, 32)}`;
         try {
-          await host.notify(
-            member.session_id,
-            "The discussion has converged and is asleep. No reply needed — whenever you have something new, just speak to wake the room.",
-            "MyBuddies · Discussion asleep", { messageId, notice: "asleep" },
-          );
+          await host.notify(member.session_id, text, "MyBuddies · Discussion asleep",
+            { messageId, notice: "asleep" });
+          convergedNotified.add(key);
         } catch (error) {
+          // The failure is remembered by omission: the next sweep retries only
+          // this recipient.
           log(`MyBuddies convergence notice for ${member.session_id}:`, error);
         }
-      }));
+      }
     }
   }
 
@@ -610,25 +615,16 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
         return;
       }
       // A session outside this project blocks the wait only during its grace
-      // period; past it, it leaves automatically instead of deadlocking the
-      // room. Reaching the project again resets the timer.
+      // period; past it, the departure is re-validated and executed in one
+      // transaction so a return confirmed elsewhere can never be undone.
       if (!stopped && (state === "unavailable" || state === "archived")) {
-        if (bus.unavailableExpired(member.session_id)) {
-          try {
-            const record = bus.membership(member.session_id);
-            const result = bus.leave(member.session_id, task.id);
-            if (result.departed && result.undermanned && result.phase !== "closed") {
-              const remaining = bus.members(record.room_id).filter((entry) => entry.live === 1);
-              void announceDeparture(record.name, record.room_id, remaining);
-            }
-          } catch (error) {
-            log("MyBuddies unavailable-seat departure:", error);
-          }
+        if (bus.leaveExpiredUnavailable(task.id, task.turn, member.session_id)) {
           arm(bus.now());
         }
         return;
       }
-      if (!stopped && state === "idle") {
+      if (!stopped && (state === "idle" || state === "busy")) {
+        // Reachable again, idle or mid-work: the absence timer starts over.
         bus.clearUnavailable(member.session_id);
       }
       // Only a truly idle member releases the wait: unavailable, archived and

@@ -1508,19 +1508,31 @@ class Bus {
   }
 
   // Records the absence of a session that no longer belongs to this project
-  // and reports whether it has outlasted the grace period: such a member must
-  // leave automatically so a room can never deadlock waiting for it.
-  unavailableExpired(session) {
+  // and, once the grace period has passed, departs it atomically. The room,
+  // turn, phase and blocked membership are all re-validated inside the same
+  // transaction: another instance having confirmed the member's return (or
+  // the room having moved on) voids the departure entirely.
+  leaveExpiredUnavailable(id, turn, session) {
     return this.write(() => {
       const member = this.get("SELECT * FROM member WHERE session_id=? AND live=1", session);
-      if (!member) return false;
+      if (!member || member.room_id !== id) return false;
+      const room = this.room(id);
+      if (room.phase !== "waiting" || room.turn !== turn) return false;
+      const blocked = new Set(JSON.parse(room.blocked_sessions ?? "[]"));
+      if (!blocked.has(member.session_id)) return false;
       const now = this.now();
       if (member.unavailable_since === 0) {
         this.run("UPDATE member SET unavailable_since=? WHERE room_id=? AND position=?",
           now, member.room_id, member.position);
         return false;
       }
-      return now - member.unavailable_since >= unavailableGraceMs;
+      if (now - member.unavailable_since < unavailableGraceMs) return false;
+      // Past the grace period and still blocking the same waiting turn: leave.
+      this.run("UPDATE member SET live=0 WHERE room_id=? AND position=?",
+        member.room_id, member.position);
+      this.append(room.id, room.turn, "left", member.name);
+      this.advance(room, "left");
+      return true;
     });
   }
 

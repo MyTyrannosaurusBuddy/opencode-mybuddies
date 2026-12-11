@@ -4805,3 +4805,112 @@ test("convergence notices are skipped on hosts without resumeless notify (OpenCo
   await runtime.tick();
   assert.deepEqual(notified, []);
 });
+
+test("convergence notices use a per-recipient id and retry only failures", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  const notified = [];
+  let failB = true;
+  const runtime = createRuntime(bus, {
+    resumelessNotify: true,
+    state: async () => ({ state: "idle" }),
+    wake: async () => {},
+    notify: async (id, text, description, options) => {
+      if (id === "B" && failB) throw new Error("synthetic conflict");
+      notified.push({ id, text, messageId: options?.messageId });
+    },
+  });
+  speak(bus, "A", "Opening");
+  readAll(bus, "B");
+  bus.pass("B", { room, turn: 2, outcome: "ignore_me" });
+  await runtime.tick();
+  // B's delivery failed: only A was reached, and the ids differ per recipient.
+  assert.equal(notified.length, 1);
+  assert.equal(notified[0].id, "A");
+  failB = false;
+  await runtime.tick();
+  // The next sweep retries B alone and never re-notifies A.
+  assert.equal(notified.length, 2);
+  assert.equal(notified[1].id, "B");
+  assert.notEqual(notified[0].messageId, notified[1].messageId);
+});
+
+test("a busy member returning to the project resets the absence timer too", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  bus.dispatch(room, 2, "unavailable");
+  bus.dispatch(room, 3, "idle");
+  assert.ok(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u > 0);
+  // B returns and is working again: the timer resets on busy too.
+  const runtime = createRuntime(bus, {
+    state: async () => ({ state: "busy", busySince: 900 }),
+    wake: async () => {},
+    isRunning: () => true,
+    runningSince: () => 900,
+  });
+  fx.advance(5_000);
+  await runtime.tick();
+  assert.equal(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u, 0);
+  assert.equal(bus.hasLiveMembership("B"), true);
+});
+
+test("the expired-unavailable departure re-validates the room state in one transaction", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  bus.dispatch(room, 2, "unavailable");
+  bus.dispatch(room, 3, "idle");
+  const staleTurn = bus.room(room).turn;
+  // Another instance already confirmed B back and resumed the discussion: the
+  // stale departure must not go through even though the absence record looks
+  // expired.
+  assert.equal(bus.recheckParked(room, staleTurn, "B"), true);
+  assert.equal(bus.room(room).phase, "discussion");
+  assert.equal(bus.leaveExpiredUnavailable(room, staleTurn, "B"), false);
+  assert.equal(bus.hasLiveMembership("B"), true);
+});
+
+test("a convergence notice is skipped once the room woke up again", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  const notified = [];
+  const runtime = createRuntime(bus, {
+    resumelessNotify: true,
+    state: async () => ({ state: "idle" }),
+    wake: async () => {},
+    notify: async (id, text, description, options) => { notified.push({ id, text }); },
+  });
+  speak(bus, "A", "Opening");
+  readAll(bus, "B");
+  bus.pass("B", { room, turn: 2, outcome: "ignore_me" });
+  // Someone wakes the room before the notice sweep runs (off-turn wake).
+  bus.say("A", { room, text: "Already moving on" });
+  await runtime.tick();
+  assert.deepEqual(notified, []);
+});
+
+test("the round-limit notice says the budget ran out, not convergence", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = bus.start({ members: roster(["A", "B"]), topic: "T", maxRounds: 1, turnMs: 10_000 });
+  const notified = [];
+  const runtime = createRuntime(bus, {
+    resumelessNotify: true,
+    state: async () => ({ state: "idle" }),
+    wake: async () => {},
+    notify: async (id, text, description, options) => { notified.push({ id, text }); },
+  });
+  // Burn the round budget without unanimity: A speaks and B passes.
+  speak(bus, "A", "One");
+  readAll(bus, "B");
+  bus.pass("B", { room, turn: 2, outcome: "pass" });
+  await runtime.tick();
+  assert.equal(bus.room(room).phase, "sleeping");
+  assert.equal(bus.room(room).reason, "round_limit");
+  assert.ok(notified.every((entry) => /budget|round limit|exhausted/iu.test(entry.text)), JSON.stringify(notified));
+});
