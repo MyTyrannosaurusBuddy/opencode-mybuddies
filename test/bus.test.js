@@ -4709,7 +4709,7 @@ test("a v16 database upgrades to v20 and keeps its data", async (t) => {
     legacy.close();
   }
   const migrated = await fx.open();
-  assert.equal(migrated.get("PRAGMA user_version").user_version, 25);
+  assert.equal(migrated.get("PRAGMA user_version").user_version, 26);
   const columns = migrated.all("PRAGMA table_info(member)").map((column) => column.name);
   for (const column of ["round_since", "steer_attempt", "last_execution", "interrupted_execution"]) {
     assert.ok(columns.includes(column), column);
@@ -5168,7 +5168,7 @@ test("upgrading from v22 continues the probe sequence above the old watermark", 
   // The upgrade must rebuild a counter above the old watermark and keep the
   // absence timer: the first probe after upgrading advances the room.
   const upgraded = await fx.open();
-  assert.equal(upgraded.get("PRAGMA user_version").user_version, 25);
+  assert.equal(upgraded.get("PRAGMA user_version").user_version, 26);
   assert.ok(upgraded.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u > 0);
   const seq = upgraded.claimProbeSeq();
   assert.ok(seq > watermark, `${seq} vs ${watermark}`);
@@ -5241,12 +5241,45 @@ test("an in-flight probe from an older instance cannot stall the upgraded room",
   bus.db.exec("PRAGMA user_version=22");
   bus.close();
   const upgraded = await fx.open();
-  // The older instance's delayed response lands after the migration and
-  // writes its millisecond timestamp into the legacy field only.
-  upgraded.run("UPDATE member SET probe_at=? WHERE room_id=? AND name='B'", watermark + 5_000, room);
+  // The older instance's delayed response lands after the migration: the
+  // fence rejects the legacy write outright, so it cannot poison anything.
+  assert.throws(() => upgraded.run(
+    "UPDATE member SET probe_at=? WHERE room_id=? AND name='B'", watermark + 5_000, room), /fenced/);
   // The first effective probe of the new build must still advance the room.
   const seq = upgraded.claimProbeSeq();
   const turn = upgraded.room(room).turn;
   assert.equal(upgraded.applyProbe("B", room, turn, seq, "idle").accepted, true);
   assert.equal(upgraded.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u, 0);
+});
+
+test("the migration boundary fences a delayed legacy probe write", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  // Shape the database as v24: a waiting room whose probes were accepted
+  // under the shared counter, without the dedicated sequence field.
+  const { room } = start(bus, ["A", "B"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  bus.dispatch(room, 2, "unavailable");
+  bus.dispatch(room, 3, "idle");
+  assert.equal(bus.room(room).phase, "waiting");
+  bus.db.exec("ALTER TABLE member DROP COLUMN probe_seq_at");
+  bus.db.exec("PRAGMA user_version=24");
+  bus.close();
+  // Reopen to migrate, as the newer build of an overlapping instance would.
+  const upgraded = await fx.open();
+  assert.equal(upgraded.get("PRAGMA user_version").user_version, 26);
+  const turn = upgraded.room(room).turn;
+  const timer = () => upgraded.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u;
+  assert.ok(timer() > 0);
+  // The still-running older instance commits its delayed probe now: its
+  // transaction opens with the legacy watermark write, which the fence
+  // aborts — neither the absence timer nor the wait can move.
+  assert.throws(() => upgraded.run(
+    "UPDATE member SET probe_at=? WHERE room_id=? AND name='B'", 999, room), /fenced/);
+  assert.equal(upgraded.room(room).phase, "waiting");
+  assert.ok(timer() > 0);
+  // The first valid probe of the new build still recovers the room.
+  const seq = upgraded.claimProbeSeq();
+  assert.equal(upgraded.applyProbe("B", room, turn, seq, "idle").accepted, true);
+  assert.equal(timer(), 0);
 });

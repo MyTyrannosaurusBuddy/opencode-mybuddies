@@ -8,7 +8,7 @@ export const limits = { members: 8, topic: 4000, speech: 6000, page: 3 };
 // users or models choosing a budget. This just stops an endless loop burning
 // tokens if nobody ever converges.
 export const maxRoundsFuse = 1000;
-export const schemaVersion = 25;
+export const schemaVersion = 26;
 const inspectedKinds = "'topic','speech'";
 const wakeLeaseMs = 8_000;
 const speakerGraceMs = 1_200;
@@ -306,6 +306,22 @@ class Bus {
         const { seq } = this.get("SELECT seq FROM probe_seq");
         this.run("UPDATE member SET probe_seq_at=?", seq);
         this.db.exec("PRAGMA user_version=25");
+      }
+      if (schema < 26) {
+        // Fence the legacy watermark at the migration boundary: an older
+        // instance whose probe was in flight when the new build migrated
+        // keeps validating and writing member.probe_at (millisecond
+        // timestamps), and its own validation cannot see the new
+        // probe_seq_at field. The trigger aborts the whole write
+        // transaction, so a delayed legacy response can neither change the
+        // absence timer nor release a wait.
+        this.db.exec(`CREATE TRIGGER IF NOT EXISTS reject_legacy_probe_write
+          AFTER UPDATE OF probe_at ON member
+          WHEN NEW.probe_at != OLD.probe_at
+          BEGIN
+            SELECT RAISE(ABORT, 'legacy probe_at writes are fenced after the upgrade');
+          END`);
+        this.db.exec("PRAGMA user_version=26");
       }
   }
 
