@@ -8,7 +8,7 @@ export const limits = { members: 8, topic: 4000, speech: 6000, page: 3 };
 // users or models choosing a budget. This just stops an endless loop burning
 // tokens if nobody ever converges.
 export const maxRoundsFuse = 1000;
-export const schemaVersion = 23;
+export const schemaVersion = 24;
 const inspectedKinds = "'topic','speech'";
 const wakeLeaseMs = 8_000;
 const speakerGraceMs = 1_200;
@@ -187,7 +187,8 @@ class Bus {
           delivered_at INTEGER
         );
         CREATE INDEX invitation_pending ON invitation(state, to_session);
-        CREATE TABLE probe_seq (seq INTEGER PRIMARY KEY AUTOINCREMENT);
+        CREATE TABLE probe_seq (seq INTEGER NOT NULL);
+        INSERT INTO probe_seq (seq) VALUES (0);
         PRAGMA user_version=${schemaVersion};
       `);
         // The fresh DDL already carries every released column and lands on the
@@ -271,10 +272,24 @@ class Bus {
       if (schema < 23) {
         // Probe ordering across instances: every probe claims its sequence
         // from this table when it starts, so a delayed response can be
-        // rejected before it touches newer state. AUTOINCREMENT keeps the
-        // numbers monotonic even across restarts.
+        // rejected before it touches newer state.
         this.db.exec("CREATE TABLE IF NOT EXISTS probe_seq (seq INTEGER PRIMARY KEY AUTOINCREMENT)");
         this.db.exec("PRAGMA user_version=23");
+      }
+      if (schema < 24) {
+        // The schema-23 probe_seq issued one row per probe and started at 1
+        // while the v22 probe_at held millisecond timestamps: upgraded rooms
+        // kept rejecting every new probe as "delayed". Collapse the table
+        // into a single-row counter that continues from the highest number
+        // ever issued or accepted, so the very first probe after the upgrade
+        // advances the room. Absence timers keep their recorded start
+        // untouched.
+        const issuedTop = this.get("SELECT COALESCE(MAX(seq), 0) AS top FROM probe_seq").top;
+        const acceptedTop = this.get("SELECT COALESCE(MAX(probe_at), 0) AS top FROM member").top;
+        this.db.exec("DROP TABLE probe_seq");
+        this.db.exec("CREATE TABLE probe_seq (seq INTEGER NOT NULL)");
+        this.run("INSERT INTO probe_seq (seq) VALUES (?)", Math.max(issuedTop, acceptedTop));
+        this.db.exec("PRAGMA user_version=24");
       }
   }
 
@@ -1538,13 +1553,13 @@ class Bus {
     });
   }
 
-  // Every probe claims its sequence from this table when it starts: SQLite
-  // hands out a cross-instance monotonic order (write transactions serialize),
-  // so two instances probing in the same millisecond can never tie. The
-  // response submits under the same sequence and is rejected if a newer
-  // probe has already been accepted.
+  // Every probe claims its sequence from this single-row counter when it
+  // starts: SQLite hands out a cross-instance monotonic order (write
+  // transactions serialize), so two instances probing in the same millisecond
+  // can never tie. The response submits under the same sequence and is
+  // rejected if a newer probe has already been accepted.
   claimProbeSeq() {
-    return this.write(() => this.run("INSERT INTO probe_seq DEFAULT VALUES").lastInsertRowid);
+    return this.write(() => this.get("UPDATE probe_seq SET seq = seq + 1 RETURNING seq").seq);
   }
 
   // The single transactional entry point for probe results: the seat, room

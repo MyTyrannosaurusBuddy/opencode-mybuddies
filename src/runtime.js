@@ -484,12 +484,17 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
   async function announceConvergences() {
     if (!host.resumelessNotify || !host.notify) return;
     for (const room of bus.sleepingRooms()) {
+      const seated = bus.members(room.id).filter((entry) => entry.live === 1);
       const text = room.reason === "all_ignored"
         ? "The discussion has converged and is asleep. No reply needed — whenever you have something new, just speak to wake the room."
         : room.reason === "round_limit"
           ? "The discussion's round budget ran out and it is asleep. No reply needed — whenever you have something new, just speak to wake the room."
           : room.reason === "last_member"
-            ? "The discussion is asleep because too few members remain. No reply needed — the remaining member can mybuddies_leave to close the room, or the host can mybuddies_close."
+            // Reuse the status guidance's distinction: with a spectating host
+            // and one peer left, the peer leaving does not close the room.
+            ? (seated.length < 2
+              ? "The discussion is asleep because too few members remain. No reply needed — the remaining member can mybuddies_leave to close the room."
+              : "The discussion is asleep because too few members remain in the rotation. No reply needed — the host can mybuddies_close to release everyone, or the last peer can mybuddies_leave.")
             : null;
       if (text === null) continue;
       for (const member of bus.members(room.id).filter((entry) => entry.live === 1)) {

@@ -4709,7 +4709,7 @@ test("a v16 database upgrades to v20 and keeps its data", async (t) => {
     legacy.close();
   }
   const migrated = await fx.open();
-  assert.equal(migrated.get("PRAGMA user_version").user_version, 23);
+  assert.equal(migrated.get("PRAGMA user_version").user_version, 24);
   const columns = migrated.all("PRAGMA table_info(member)").map((column) => column.name);
   for (const column of ["round_since", "steer_attempt", "last_execution", "interrupted_execution"]) {
     assert.ok(columns.includes(column), column);
@@ -5147,4 +5147,79 @@ test("a converged room notifies again when it drops to the last member", async (
   assert.equal(forA.length, 2);
   assert.notEqual(forA[1].messageId, convergedId);
   assert.match(forA[1].text, /mybuddies_leave/);
+});
+
+test("upgrading from v22 continues the probe sequence above the old watermark", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  // Build a v22-shaped database: a waiting room whose probes were accepted
+  // under millisecond timestamps, then drop the counter table and downgrade.
+  const { room } = start(bus, ["A", "B"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  bus.dispatch(room, 2, "unavailable");
+  bus.dispatch(room, 3, "idle");
+  assert.equal(bus.room(room).phase, "waiting");
+  const watermark = 1_753_123_456_789;
+  bus.run("UPDATE member SET probe_at=? WHERE room_id=? AND name='B'", watermark, room);
+  assert.ok(bus.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u > 0);
+  bus.db.exec("DROP TABLE probe_seq");
+  bus.db.exec("PRAGMA user_version=22");
+  bus.close();
+  // The upgrade must rebuild a counter above the old watermark and keep the
+  // absence timer: the first probe after upgrading advances the room.
+  const upgraded = await fx.open();
+  assert.equal(upgraded.get("PRAGMA user_version").user_version, 24);
+  assert.ok(upgraded.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u > 0);
+  const seq = upgraded.claimProbeSeq();
+  assert.ok(seq > watermark, `${seq} vs ${watermark}`);
+  const turn = upgraded.room(room).turn;
+  assert.equal(upgraded.applyProbe("B", room, turn, seq, "idle").accepted, true);
+  assert.equal(upgraded.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u, 0);
+});
+
+test("the probe counter stays a single row however many probes run", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  for (let i = 0; i < 50; i += 1) bus.claimProbeSeq();
+  assert.equal(bus.get("SELECT COUNT(*) AS rows FROM probe_seq").rows, 1);
+  const { room } = start(bus, ["A", "B"]);
+  bus.close();
+  const reopened = await fx.open();
+  assert.equal(reopened.get("SELECT COUNT(*) AS rows FROM probe_seq").rows, 1);
+  assert.ok(reopened.claimProbeSeq() > 50);
+});
+
+test("the undermanned notice tells a spectating host and the last peer their real options", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = bus.start({
+    members: roster(["host", "dev", "reviewer"]), topic: "T", maxRounds: 4, turnMs: 10_000, spectate: true,
+  });
+  const notified = [];
+  const runtime = createRuntime(bus, {
+    resumelessNotify: true,
+    state: async () => ({ state: "idle" }),
+    wake: async () => {},
+    notify: async (id, text, description, options) => { notified.push({ id, text, messageId: options?.messageId }); },
+  });
+  // The two peers converge to sleep, then one leaves: a spectating host and
+  // one peer remain, and the peer leaving would not close the room.
+  assert.equal(speak(bus, "dev", "Point dev").holder, "reviewer");
+  readAll(bus, "reviewer");
+  bus.pass("reviewer", { room, turn: 2, outcome: "ignore_me" });
+  await runtime.tick();
+  bus.leave("dev", room);
+  assert.equal(bus.room(room).reason, "last_member");
+  await runtime.tick();
+  const hostNote = notified.filter((entry) => entry.id === "host").at(-1);
+  assert.match(hostNote.text, /mybuddies_close/);
+  const peerNote = notified.filter((entry) => entry.id === "reviewer").at(-1);
+  assert.match(peerNote.text, /mybuddies_leave/);
+  // A plain last-member room (everyone rotates) gets the leave-to-close text.
+  const { room: plain } = start(bus, ["A", "B"]);
+  speak(bus, "A", "One");
+  bus.leave("B", plain);
+  await runtime.tick();
+  const plainNote = notified.filter((entry) => entry.id === "A").at(-1);
+  assert.match(plainNote.text, /mybuddies_leave to close the room/);
 });
