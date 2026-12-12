@@ -4709,7 +4709,7 @@ test("a v16 database upgrades to v20 and keeps its data", async (t) => {
     legacy.close();
   }
   const migrated = await fx.open();
-  assert.equal(migrated.get("PRAGMA user_version").user_version, 28);
+  assert.equal(migrated.get("PRAGMA user_version").user_version, 29);
   const columns = migrated.all("PRAGMA table_info(member)").map((column) => column.name);
   for (const column of ["round_since", "steer_attempt", "last_execution", "interrupted_execution"]) {
     assert.ok(columns.includes(column), column);
@@ -5168,7 +5168,7 @@ test("upgrading from v22 continues the probe sequence above the old watermark", 
   // The upgrade must rebuild a counter above the old watermark and keep the
   // absence timer: the first probe after upgrading advances the room.
   const upgraded = await fx.open();
-  assert.equal(upgraded.get("PRAGMA user_version").user_version, 28);
+  assert.equal(upgraded.get("PRAGMA user_version").user_version, 29);
   assert.ok(upgraded.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u > 0);
   const seq = upgraded.claimProbeSeq();
   assert.ok(seq > watermark, `${seq} vs ${watermark}`);
@@ -5267,7 +5267,7 @@ test("the migration boundary fences a delayed legacy probe write", async (t) => 
   bus.close();
   // Reopen to migrate, as the newer build of an overlapping instance would.
   const upgraded = await fx.open();
-  assert.equal(upgraded.get("PRAGMA user_version").user_version, 28);
+  assert.equal(upgraded.get("PRAGMA user_version").user_version, 29);
   const turn = upgraded.room(room).turn;
   const timer = () => upgraded.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u;
   assert.ok(timer() > 0);
@@ -5302,7 +5302,7 @@ test("a v22 probe cannot resume the wait or restart the absence after the upgrad
   bus.db.exec("PRAGMA user_version=22");
   bus.close();
   const upgraded = await fx.open();
-  assert.equal(upgraded.get("PRAGMA user_version").user_version, 28);
+  assert.equal(upgraded.get("PRAGMA user_version").user_version, 29);
   // The migration zeroed the legacy watermark: a v22 millisecond timestamp
   // always passes its own check, so its guarded write is attempted — and
   // aborted before the scheduler can reach recheckParked or
@@ -5339,7 +5339,7 @@ test("an already-migrated v26 database resets the legacy watermark on upgrade", 
   bus.db.exec("PRAGMA user_version=26");
   bus.close();
   const upgraded = await fx.open();
-  assert.equal(upgraded.get("PRAGMA user_version").user_version, 28);
+  assert.equal(upgraded.get("PRAGMA user_version").user_version, 29);
   assert.equal(upgraded.get("SELECT probe_at AS p FROM member WHERE room_id=? AND name='B'", room).p, 0);
   assert.ok(upgraded.get("SELECT seq FROM probe_seq").seq >= 999);
   assert.throws(() => upgraded.run(
@@ -5427,6 +5427,7 @@ test("a failing participant is parked after the wake retry limit per revision", 
   for (let round = 0; round < wakeRetryLimit + 8; round += 1) {
     fx.advance(300);
     await runtime.tick();
+    await runtime.tick();
     if (bus.room(room).phase !== "discussion") continue;
     const name = ["A", "B", "C"][bus.room(room).position];
     const { turn } = bus.status(name);
@@ -5434,6 +5435,7 @@ test("a failing participant is parked after the wake retry limit per revision", 
     await runtime.invoke("mybuddies_pass", name, { room, turn, outcome: name === "B" ? "busy" : "ignore_me" });
   }
   fx.advance(300);
+  await runtime.tick();
   await runtime.tick();
   // B was woken at most wakeRetryLimit times under this one revision.
   assert.ok(wakes.filter((name) => name === "B").length <= wakeRetryLimit, JSON.stringify(wakes));
@@ -5456,6 +5458,7 @@ test("a parked participant stays parked across a restart and recovers on a new r
   for (let round = 0; round < wakeRetryLimit + 8; round += 1) {
     fx.advance(300);
     await runtime.tick();
+    await runtime.tick();
     if (bus.room(room).phase !== "discussion") continue;
     const name = ["A", "B", "C"][bus.room(room).position];
     const { turn } = bus.status(name);
@@ -5463,6 +5466,7 @@ test("a parked participant stays parked across a restart and recovers on a new r
     await runtime.invoke("mybuddies_pass", name, { room, turn, outcome: name === "B" ? "busy" : "ignore_me" });
   }
   fx.advance(300);
+  await runtime.tick();
   await runtime.tick();
   const bWakes = () => wakes.filter((name) => name === "B").length;
   const parked = bWakes();
@@ -5501,6 +5505,7 @@ test("reconsider re-arms a parked participant", async (t) => {
   for (let round = 0; round < wakeRetryLimit + 8; round += 1) {
     fx.advance(300);
     await runtime.tick();
+    await runtime.tick();
     if (bus.room(room).phase !== "discussion") continue;
     const name = ["A", "B", "C"][bus.room(room).position];
     const { turn } = bus.status(name);
@@ -5508,6 +5513,7 @@ test("reconsider re-arms a parked participant", async (t) => {
     await runtime.invoke("mybuddies_pass", name, { room, turn, outcome: name === "B" ? "busy" : "ignore_me" });
   }
   fx.advance(300);
+  await runtime.tick();
   await runtime.tick();
   const bWakes = () => wakes.filter((name) => name === "B").length;
   const parked = bWakes();
@@ -5584,4 +5590,93 @@ test("the audit log resolves and returns the room id without an explicit argumen
   const page = await runtime.invoke("mybuddies_log", "A", { room, after: first.nextAfter });
   assert.equal(page.ok, true);
   assert.equal(page.room, room);
+});
+
+test("availability replies to actual wakes are bounded by the retry limit", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  const wakes = [];
+  const runtime = createRuntime(bus, {
+    state: async () => ({ state: "idle" }),
+    wake: async (task) => { wakes.push(task.name); },
+  });
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  // On every wake B defers via availability instead of a pass: each reply
+  // charges one unit, and the third parks B for the unchanged revision.
+  for (let round = 0; round < wakeRetryLimit + 6; round += 1) {
+    fx.advance(1_100);
+    await runtime.tick();
+    await runtime.tick();
+    if (bus.room(room).phase !== "discussion") continue;
+    const name = ["A", "B", "C"][bus.room(room).position];
+    if (name === "B") {
+      await runtime.invoke("mybuddies_availability", "B", { room, busySeconds: 1 });
+    } else {
+      const { turn } = bus.status(name);
+      readAll(bus, name);
+      await runtime.invoke("mybuddies_pass", name, { room, turn, outcome: "ignore_me" });
+    }
+  }
+  fx.advance(1_100);
+  await runtime.tick();
+  await runtime.tick();
+  assert.ok(wakes.filter((name) => name === "B").length <= wakeRetryLimit, JSON.stringify(wakes));
+  const spent = bus.get("SELECT wake_streak AS s FROM member WHERE room_id=? AND name='B'", room).s;
+  assert.ok(spent >= wakeRetryLimit, JSON.stringify(spent));
+});
+
+test("one expired steer charges once and B recovers when idle", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  const wakes = [];
+  const steers = [];
+  const runtime = createRuntime(bus, {
+    state: async (id) => (id === "B" ? { state: "busy", busySince: 9_999 } : { state: "idle" }),
+    feedback: async (id) => { steers.push(id); },
+    wake: async (task) => { wakes.push(task.name); },
+  });
+  const bStreak = () => bus.get("SELECT wake_streak AS s FROM member WHERE room_id=? AND name='B'", room).s;
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  // B is busy with a fixed busySince: it gets one steer and no wake.
+  fx.advance(300);
+  await runtime.tick();
+  assert.ok(steers.length >= 1, JSON.stringify(steers));
+  assert.equal(wakes.filter((name) => name === "B").length, 0);
+  // The window expires with B still busy: one settle, one charge.
+  fx.advance(181_000);
+  await runtime.tick();
+  assert.equal(bStreak(), 1);
+  // C burns busy, busy, ignore_me while B keeps the same fixed execution;
+  // re-registrations inside the window must not charge again.
+  const cOutcomes = ["busy", "busy", "ignore_me"];
+  let cIndex = 0;
+  for (let round = 0; round < 16 && cIndex < 3; round += 1) {
+    fx.advance(300);
+    await runtime.tick();
+    if (bus.room(room).phase !== "discussion") continue;
+    const name = ["A", "B", "C"][bus.room(room).position];
+    if (name !== "C") continue;
+    const { turn } = bus.status(name);
+    readAll(bus, name);
+    await runtime.invoke("mybuddies_pass", name, { room, turn, outcome: cOutcomes[cIndex] });
+    cIndex += 1;
+  }
+  assert.equal(cIndex, 3);
+  assert.equal(bStreak(), 1);
+  // B turns idle after a reopen: with budget left it wakes without any
+  // reconsider or new speech.
+  fx.close(bus);
+  const reopened = await fx.open();
+  const runtime2 = createRuntime(reopened, {
+    state: async () => ({ state: "idle" }),
+    wake: async (task) => { wakes.push(task.name); },
+  });
+  fx.advance(181_000);
+  for (let i = 0; i < 8; i += 1) {
+    fx.advance(5_001);
+    await runtime2.tick();
+  }
+  assert.ok(wakes.includes("B"), JSON.stringify(wakes));
 });

@@ -8,7 +8,7 @@ export const limits = { members: 8, topic: 4000, speech: 6000, page: 3 };
 // users or models choosing a budget. This just stops an endless loop burning
 // tokens if nobody ever converges.
 export const maxRoundsFuse = 1000;
-export const schemaVersion = 28;
+export const schemaVersion = 29;
 const inspectedKinds = "'topic','speech'";
 const wakeLeaseMs = 8_000;
 const speakerGraceMs = 1_200;
@@ -162,6 +162,8 @@ class Bus {
           unavailable_since INTEGER NOT NULL DEFAULT 0, probe_at INTEGER NOT NULL DEFAULT 0,
           probe_seq_at INTEGER NOT NULL DEFAULT 0,
           wake_streak INTEGER NOT NULL DEFAULT 0, wake_streak_revision INTEGER NOT NULL DEFAULT 0,
+          wake_charged_turn INTEGER NOT NULL DEFAULT 0,
+          steer_turn INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY (room_id, position), UNIQUE (room_id, session_id), UNIQUE (room_id, name)
         );
         CREATE UNIQUE INDEX member_active_session ON member(session_id) WHERE live = 1;
@@ -363,6 +365,21 @@ class Bus {
           this.db.exec("ALTER TABLE member ADD COLUMN wake_streak_revision INTEGER NOT NULL DEFAULT 0");
         }
         this.db.exec("PRAGMA user_version=28");
+      }
+      if (schema < 29) {
+        // The wake budget charges at most once per turn: the turn number of
+        // the latest charge, so repeated settlements of one attempt (a steer
+        // re-registration, a recheck) never burn the budget twice. Steer
+        // registrations remember their turn, so a window that settles on a
+        // later turn is passive — a prior turn's steer never charges.
+        const memberCols = this.all("PRAGMA table_info(member)").map((column) => column.name);
+        if (!memberCols.includes("wake_charged_turn")) {
+          this.db.exec("ALTER TABLE member ADD COLUMN wake_charged_turn INTEGER NOT NULL DEFAULT 0");
+        }
+        if (!memberCols.includes("steer_turn")) {
+          this.db.exec("ALTER TABLE member ADD COLUMN steer_turn INTEGER NOT NULL DEFAULT 0");
+        }
+        this.db.exec("PRAGMA user_version=29");
       }
   }
 
@@ -897,9 +914,11 @@ class Bus {
       this.run("UPDATE member SET cursor=? WHERE room_id=? AND position=?", seq, room.id, member.position);
       // A direct commit proves the holder can respond mid-work: clear this
       // member's steer memory so its next busy spell gets a fresh window, and
-      // the round's execution marker with it.
+      // the round's execution marker with it. The window itself closes too —
+      // a committed round must never leak its steer window onward.
       this.run("UPDATE member SET steer_since=0, steer_delivered=0, round_since=0, steer_attempt=0 WHERE room_id=? AND position=?",
         room.id, member.position);
+      if (room.steer_until > 0) this.run("UPDATE room SET steer_until=0 WHERE id=?", room.id);
       // The speech itself is the speaker's stance on the current revision, so
       // it is never woken again for a formality vote.
       this.run("UPDATE member SET ignored_revision=? WHERE room_id=? AND position=?", seq, room.id, member.position);
@@ -936,27 +955,32 @@ class Bus {
     });
   }
 
-  // A charged settlement is one where the member was actually woken or
-  // steered for this round and failed to complete it (busy reply, failed
-  // execution, timeout, interruption). A passive skip (still busy from an
-  // earlier spell, or a parked budget) leaves the streak exactly as it is:
-  // skipping a member that was never asked must never burn its budget.
-  finishWithoutSpeech(room, member, outcome, charged = true) {
+  // A turn is only charged against the wake budget when this round actually
+  // asked the member for a response (a wake was claimed or a steer was
+  // registered) and the member failed to complete it. Passive skips — still
+  // busy from an earlier spell, a parked budget, a pre-dispatch availability
+  // handoff — leave the streak exactly as it is. One attempt is charged at
+  // most once: wake_charged_turn remembers the turn of the latest charge.
+  finishWithoutSpeech(room, member, outcome) {
     // The round's execution marker dies with the round: a failure arriving
-    // after this settlement can no longer be matched to anything.
+    // after this settlement can no longer be matched to anything. Only a
+    // steer registered for this very turn counts as an attempt: a window
+    // that settles after the room moved on is passive, and the settled
+    // execution keeps its steer_since so it is never steered again.
+    const attempted = room.wake_attempts > 0
+      || (member.steer_since > 0 && member.steer_turn === room.turn);
     this.run("UPDATE member SET round_since=0, steer_attempt=0 WHERE room_id=? AND position=?",
       room.id, member.position);
-    // The wake budget: busy, timeout and interrupted rounds count as
-    // unfinished, per member and per revision — but only when charged.
-    // Every other outcome proves the member responded and resets the run. A
-    // revision move invalidates the run by itself (the revision rides in
-    // wake_streak_revision), so new speech needs no explicit reset.
-    if ((outcome === "busy" || outcome === "timeout") && charged) {
+    // The steer window belongs to this turn's holder; once the turn settles
+    // the window must not leak into the next holder's registration.
+    if (room.steer_until > 0) this.run("UPDATE room SET steer_until=0 WHERE id=?", room.id);
+    if ((outcome === "busy" || outcome === "timeout") && attempted
+      && member.wake_charged_turn !== room.turn) {
       const streak = member.wake_streak_revision === room.high_water ? member.wake_streak + 1 : 1;
-      this.run("UPDATE member SET wake_streak=?, wake_streak_revision=? WHERE room_id=? AND position=?",
-        streak, room.high_water, room.id, member.position);
+      this.run("UPDATE member SET wake_streak=?, wake_streak_revision=?, wake_charged_turn=? WHERE room_id=? AND position=?",
+        streak, room.high_water, room.turn, room.id, member.position);
     } else if (outcome !== "busy" && outcome !== "timeout" && member.wake_streak !== 0) {
-      this.run("UPDATE member SET wake_streak=0, wake_streak_revision=0 WHERE room_id=? AND position=?",
+      this.run("UPDATE member SET wake_streak=0, wake_streak_revision=0, wake_charged_turn=0 WHERE room_id=? AND position=?",
         room.id, member.position);
     }
     const seq = this.append(room.id, room.turn, outcome, member.name);
@@ -1128,9 +1152,10 @@ class Bus {
       if (withdrewVote) this.append(room.id, room.turn, "vote_retracted", member.name);
       if (busyUntil > this.now() && room.position === member.position && activePhase(room.phase)
         && !(room.phase === "discussion" && hasCurrentVote && !withdrewVote)) {
-        // The member marked itself busy before being asked: the handoff is a
-        // passive skip, not a failed reply to a wake, so the budget stays.
-        this.finishWithoutSpeech(room, member, this.now() >= room.deadline ? "timeout" : "busy", false);
+        // The handoff charges only when the member was actually asked this
+        // round and is deferring from within its wake; a pre-dispatch mark
+        // stays passive.
+        this.finishWithoutSpeech(room, member, this.now() >= room.deadline ? "timeout" : "busy");
       }
       if (withdrewVote && priorPhase === "waiting") this.releaseWait(room);
       else if (room.phase === "waiting") this.run("UPDATE room SET wake_at=? WHERE id=?", this.now(), room.id);
@@ -1531,11 +1556,10 @@ class Bus {
         return null;
       }
       // The wake budget is spent for this revision: skip the turn without a
-      // model wake. The skip is passive — the streak stays spent so the park
-      // persists across reloads and instances until the revision moves or
-      // the member explicitly reconsiders.
+      // model wake. The skip is passive — no attempt is charged, and the
+      // park persists until the revision moves or the member reconsiders.
       if (this.wakeBudgetSpent(room, member)) {
-        this.finishWithoutSpeech(room, member, "busy", false);
+        this.finishWithoutSpeech(room, member, "busy");
         return null;
       }
       // A session the user explicitly stopped is never woken or steered, no
@@ -1555,7 +1579,8 @@ class Bus {
       // - idle without an enqueued notice, or archived/unavailable: forfeit
       //   conservatively — a user-stopped session must never be restarted;
       // - unknown: re-check inside the window.
-      if (member.steer_since > 0 && room.steer_until > 0 && room.read_through === null) {
+      if (member.steer_since > 0 && member.steer_turn === room.turn
+        && room.steer_until > 0 && room.read_through === null) {
         if (now >= room.steer_until) {
           this.finishWithoutSpeech(room, member, "busy");
           return null;
@@ -1591,10 +1616,9 @@ class Bus {
         }
         const kind = state === "busy" || member.busy_until > now ? "busy" : "timeout";
         // A still-busy member skipped before its deadline was never asked
-        // this round: the skip is passive and its wake budget stays. A
-        // deadline expiry or a settled execution is a charged failure.
-        const passiveBusySkip = member.busy_until > now && now < room.deadline;
-        this.finishWithoutSpeech(room, member, kind, !passiveBusySkip);
+        // this round, so the settlement is passive unless a wake or steer
+        // attempt was actually recorded for it.
+        this.finishWithoutSpeech(room, member, kind);
         return null;
       }
       if (state === "unknown") return { waitUntil: this.now() + 1000 };
@@ -1671,8 +1695,8 @@ class Bus {
           if (room.steer_until === 0) {
             this.run("UPDATE room SET steer_until=? WHERE id=?", until, id);
           }
-          this.run("UPDATE member SET steer_since=?, steer_delivered=0, round_since=?, steer_attempt=0 WHERE room_id=? AND position=?",
-            busySince, busySince, room.id, member.position);
+          this.run("UPDATE member SET steer_since=?, steer_delivered=0, round_since=?, steer_attempt=0, steer_turn=? WHERE room_id=? AND position=?",
+            busySince, busySince, room.turn, room.id, member.position);
           return { steer: true, waitUntil: until };
         }
         this.finishWithoutSpeech(room, member, "busy");
