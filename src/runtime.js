@@ -99,10 +99,11 @@ export const tools = {
     execute: ({ bus }, args, session) => {
       // Membership, phase, holder and steer-window checks run together with
       // the page query in one transaction, so the page never contains
-      // speech committed after the authorization.
-      const rows = bus.auditLog(session, args.room, args.after, limits.page + 1);
+      // speech committed after the authorization. The resolved room id comes
+      // back from that same transaction even when the caller omitted it.
+      const { room: resolved, rows } = bus.auditLog(session, args.room, args.after, limits.page + 1);
       const entries = rows.slice(0, limits.page);
-      return { room: args.room, entries, more: rows.length > entries.length, nextAfter: entries.at(-1)?.seq ?? args.after ?? 0 };
+      return { room: resolved, entries, more: rows.length > entries.length, nextAfter: entries.at(-1)?.seq ?? args.after ?? 0 };
     },
   },
   mybuddies_close: {

@@ -667,8 +667,9 @@ class Bus {
         && this.now() >= room.steer_until && room.read_through === null) {
         requireBus(false, "The token has moved on: this round was skipped while you were busy. Wait for your next turn.");
       }
-      return this.all("SELECT seq, turn, kind, author, text, time FROM event WHERE room_id=? AND seq>? ORDER BY seq LIMIT ?",
+      const rows = this.all("SELECT seq, turn, kind, author, text, time FROM event WHERE room_id=? AND seq>? ORDER BY seq LIMIT ?",
         room.id, after, limit);
+      return { room: room.id, rows };
     });
   }
 
@@ -935,21 +936,26 @@ class Bus {
     });
   }
 
-  finishWithoutSpeech(room, member, outcome) {
+  // A charged settlement is one where the member was actually woken or
+  // steered for this round and failed to complete it (busy reply, failed
+  // execution, timeout, interruption). A passive skip (still busy from an
+  // earlier spell, or a parked budget) leaves the streak exactly as it is:
+  // skipping a member that was never asked must never burn its budget.
+  finishWithoutSpeech(room, member, outcome, charged = true) {
     // The round's execution marker dies with the round: a failure arriving
     // after this settlement can no longer be matched to anything.
     this.run("UPDATE member SET round_since=0, steer_attempt=0 WHERE room_id=? AND position=?",
       room.id, member.position);
-    // The wake budget: busy, timeout and interrupted rounds all count as
-    // unfinished, per member and per revision. Every other outcome proves the
-    // member responded and resets the run. A revision move invalidates the
-    // run by itself (the revision rides in wake_streak_revision), so new
-    // speech needs no explicit reset.
-    if (outcome === "busy" || outcome === "timeout") {
+    // The wake budget: busy, timeout and interrupted rounds count as
+    // unfinished, per member and per revision — but only when charged.
+    // Every other outcome proves the member responded and resets the run. A
+    // revision move invalidates the run by itself (the revision rides in
+    // wake_streak_revision), so new speech needs no explicit reset.
+    if ((outcome === "busy" || outcome === "timeout") && charged) {
       const streak = member.wake_streak_revision === room.high_water ? member.wake_streak + 1 : 1;
       this.run("UPDATE member SET wake_streak=?, wake_streak_revision=? WHERE room_id=? AND position=?",
         streak, room.high_water, room.id, member.position);
-    } else if (member.wake_streak !== 0) {
+    } else if (outcome !== "busy" && outcome !== "timeout" && member.wake_streak !== 0) {
       this.run("UPDATE member SET wake_streak=0, wake_streak_revision=0 WHERE room_id=? AND position=?",
         room.id, member.position);
     }
@@ -1122,7 +1128,9 @@ class Bus {
       if (withdrewVote) this.append(room.id, room.turn, "vote_retracted", member.name);
       if (busyUntil > this.now() && room.position === member.position && activePhase(room.phase)
         && !(room.phase === "discussion" && hasCurrentVote && !withdrewVote)) {
-        this.finishWithoutSpeech(room, member, this.now() >= room.deadline ? "timeout" : "busy");
+        // The member marked itself busy before being asked: the handoff is a
+        // passive skip, not a failed reply to a wake, so the budget stays.
+        this.finishWithoutSpeech(room, member, this.now() >= room.deadline ? "timeout" : "busy", false);
       }
       if (withdrewVote && priorPhase === "waiting") this.releaseWait(room);
       else if (room.phase === "waiting") this.run("UPDATE room SET wake_at=? WHERE id=?", this.now(), room.id);
@@ -1523,11 +1531,11 @@ class Bus {
         return null;
       }
       // The wake budget is spent for this revision: skip the turn without a
-      // model wake. The streak keeps counting so the skip persists across
-      // reloads and instances until the revision moves or the member
-      // explicitly reconsiders.
+      // model wake. The skip is passive — the streak stays spent so the park
+      // persists across reloads and instances until the revision moves or
+      // the member explicitly reconsiders.
       if (this.wakeBudgetSpent(room, member)) {
-        this.finishWithoutSpeech(room, member, "busy");
+        this.finishWithoutSpeech(room, member, "busy", false);
         return null;
       }
       // A session the user explicitly stopped is never woken or steered, no
@@ -1582,7 +1590,11 @@ class Bus {
           return { waitUntil: now + recheckMs };
         }
         const kind = state === "busy" || member.busy_until > now ? "busy" : "timeout";
-        this.finishWithoutSpeech(room, member, kind);
+        // A still-busy member skipped before its deadline was never asked
+        // this round: the skip is passive and its wake budget stays. A
+        // deadline expiry or a settled execution is a charged failure.
+        const passiveBusySkip = member.busy_until > now && now < room.deadline;
+        this.finishWithoutSpeech(room, member, kind, !passiveBusySkip);
         return null;
       }
       if (state === "unknown") return { waitUntil: this.now() + 1000 };

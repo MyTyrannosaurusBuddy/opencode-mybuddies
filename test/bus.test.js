@@ -5521,3 +5521,67 @@ test("reconsider re-arms a parked participant", async (t) => {
   await runtime.tick();
   assert.ok(bWakes() >= parked + 1, JSON.stringify(wakes));
 });
+
+test("passive busy skips never burn the wake budget", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  const wakes = [];
+  const runtime = createRuntime(bus, {
+    state: async () => ({ state: "idle" }),
+    wake: async (task) => { wakes.push(task.name); },
+  });
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  // B marks itself busy before dispatch: its turns become passive skips.
+  await runtime.invoke("mybuddies_availability", "B", { room, busySeconds: 60 });
+  // C burns three wakes: busy, busy, ignore_me.
+  const cOutcomes = ["busy", "busy", "ignore_me"];
+  let cIndex = 0;
+  for (let round = 0; round < 14 && cIndex < 3; round += 1) {
+    fx.advance(300);
+    await runtime.tick();
+    if (bus.room(room).phase !== "discussion") continue;
+    const name = ["A", "B", "C"][bus.room(room).position];
+    if (name !== "C") continue;
+    const { turn } = bus.status(name);
+    readAll(bus, name);
+    await runtime.invoke("mybuddies_pass", name, { room, turn, outcome: cOutcomes[cIndex] });
+    cIndex += 1;
+  }
+  assert.equal(cIndex, 3);
+  fx.advance(300);
+  await runtime.tick();
+  // B was never asked, so its budget is untouched and the wait is on it.
+  assert.equal(bus.get("SELECT wake_streak AS s FROM member WHERE room_id=? AND name='B'", room).s, 0);
+  assert.equal(bus.room(room).phase, "waiting");
+  // Reopen before expiry, then let the busy window lapse: B gets its wake
+  // without reconsider or new speech.
+  fx.close(bus);
+  const reopened = await fx.open();
+  const runtime2 = createRuntime(reopened, {
+    state: async () => ({ state: "idle" }),
+    wake: async (task) => { wakes.push(task.name); },
+  });
+  fx.advance(61_000);
+  for (let i = 0; i < 8; i += 1) {
+    fx.advance(5_001);
+    await runtime2.tick();
+  }
+  assert.ok(wakes.includes("B"), JSON.stringify(wakes));
+});
+
+test("the audit log resolves and returns the room id without an explicit argument", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  const runtime = createRuntime(bus, { state: async () => ({ state: "idle" }) });
+  const first = await runtime.invoke("mybuddies_log", "A", {});
+  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.equal(first.room, room);
+  const explicit = await runtime.invoke("mybuddies_log", "A", { room });
+  assert.equal(explicit.ok, true);
+  assert.equal(explicit.room, room);
+  const page = await runtime.invoke("mybuddies_log", "A", { room, after: first.nextAfter });
+  assert.equal(page.ok, true);
+  assert.equal(page.room, room);
+});
