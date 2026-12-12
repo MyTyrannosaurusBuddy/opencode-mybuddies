@@ -97,23 +97,12 @@ export const tools = {
     description: "Read the audit trail including passes and timeouts. Use nextAfter to fetch the next page. While the room is actively rotating, only the token holder may read it; the operator CLI always keeps full access.",
     input: schema({ room, after }),
     execute: ({ bus }, args, session) => {
-      const member = bus.membership(session, args.room);
-      const room = bus.room(member.room_id);
-      // The audit trail follows the same visibility as reading: in an active
-      // room only the holder may look, so a member cannot read ahead of its
-      // turn through the back door.
-      if (room.phase === "discussion" && room.position !== member.position) {
-        requireBus(false, "You do not hold the speaking token. The audit trail opens when you hold the token or the room leaves its active phase.");
-      }
-      // The holder itself loses the peek once its steer window expired unread:
-      // the turn has moved on, and the log must not leak the body it missed.
-      if (room.phase === "discussion" && room.steer_until > 0
-        && bus.now() >= room.steer_until && room.read_through === null) {
-        requireBus(false, "The token has moved on: this round was skipped while you were busy. Wait for your next turn.");
-      }
-      const rows = bus.history(member.room_id, args.after, limits.page + 1);
+      // Membership, phase, holder and steer-window checks run together with
+      // the page query in one transaction, so the page never contains
+      // speech committed after the authorization.
+      const rows = bus.auditLog(session, args.room, args.after, limits.page + 1);
       const entries = rows.slice(0, limits.page);
-      return { room: member.room_id, entries, more: rows.length > entries.length, nextAfter: entries.at(-1)?.seq ?? args.after ?? 0 };
+      return { room: args.room, entries, more: rows.length > entries.length, nextAfter: entries.at(-1)?.seq ?? args.after ?? 0 };
     },
   },
   mybuddies_close: {
@@ -454,7 +443,10 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
     if (!result || result.waitUntil !== undefined) return result;
     let failure = null;
     try {
-      const snippet = bus.recentSnippet(task.id);
+      // The snippet was captured inside the dispatch claim: a speech
+      // committed by another instance after the claim must never leak into
+      // this turn's notice.
+      const snippet = result.snippet ?? null;
       // Strip a leading 【author】 self-marker from the snippet so the display
       // line does not repeat the author name twice.
       const cleaned = snippet ? snippet.text.replace(/^【[^】]*】\s*/u, "") : "";

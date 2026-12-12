@@ -8,7 +8,7 @@ export const limits = { members: 8, topic: 4000, speech: 6000, page: 3 };
 // users or models choosing a budget. This just stops an endless loop burning
 // tokens if nobody ever converges.
 export const maxRoundsFuse = 1000;
-export const schemaVersion = 27;
+export const schemaVersion = 28;
 const inspectedKinds = "'topic','speech'";
 const wakeLeaseMs = 8_000;
 const speakerGraceMs = 1_200;
@@ -29,6 +29,12 @@ export const busySteerWindowMs = 180_000;
 export const unavailableGraceMs = 10 * 60_000;
 // A failed steer delivery is retried inside its window under a short backoff.
 export const steerRetryMs = 5_000;
+// How many consecutive unfinished rounds (failed executions, busy passes,
+// timeouts) one member may burn under a single revision before it is parked:
+// its turns are then skipped without a model wake until the revision moves or
+// it explicitly reconsiders. Kept small on purpose — a broken session should
+// not hold the room hostage, and a working one rarely defers this often.
+export const wakeRetryLimit = 3;
 const wakeDeltaBytes = 4_096;
 const wakeDeltaEntries = 16;
 const parkedRecheckMs = 5_000;
@@ -155,6 +161,7 @@ class Bus {
           last_execution INTEGER NOT NULL DEFAULT 0, steer_attempt INTEGER NOT NULL DEFAULT 0,
           unavailable_since INTEGER NOT NULL DEFAULT 0, probe_at INTEGER NOT NULL DEFAULT 0,
           probe_seq_at INTEGER NOT NULL DEFAULT 0,
+          wake_streak INTEGER NOT NULL DEFAULT 0, wake_streak_revision INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY (room_id, position), UNIQUE (room_id, session_id), UNIQUE (room_id, name)
         );
         CREATE UNIQUE INDEX member_active_session ON member(session_id) WHERE live = 1;
@@ -343,6 +350,19 @@ class Bus {
             SELECT RAISE(ABORT, 'legacy probe_at writes are fenced after the upgrade');
           END`);
         this.db.exec("PRAGMA user_version=27");
+      }
+      if (schema < 28) {
+        // The wake budget: consecutive unfinished rounds per member under one
+        // revision, persisted across reloads. Past the retry limit the member
+        // is parked until the revision moves or it explicitly reconsiders.
+        const memberCols = this.all("PRAGMA table_info(member)").map((column) => column.name);
+        if (!memberCols.includes("wake_streak")) {
+          this.db.exec("ALTER TABLE member ADD COLUMN wake_streak INTEGER NOT NULL DEFAULT 0");
+        }
+        if (!memberCols.includes("wake_streak_revision")) {
+          this.db.exec("ALTER TABLE member ADD COLUMN wake_streak_revision INTEGER NOT NULL DEFAULT 0");
+        }
+        this.db.exec("PRAGMA user_version=28");
       }
   }
 
@@ -629,6 +649,29 @@ class Bus {
       id, after, limit);
   }
 
+  // The audit trail for the tool, served in one transaction: the membership,
+  // phase, holder and steer-window checks decide against the exact same
+  // snapshot the page query reads, so a page can never mix speech committed
+  // after the authorization with the authorization itself. The operator CLI
+  // keeps its full access through history().
+  auditLog(session, id, after = 0, limit = 20) {
+    return this.write(() => {
+      const member = this.membership(session, id);
+      const room = this.room(member.room_id);
+      requireBus(member.live === 1 || room.phase === "closed",
+        "You left this room; its open discussion is only visible to seated members. Start your own room, or ask a seated peer to relay.");
+      if (room.phase === "discussion" && room.position !== member.position) {
+        requireBus(false, "You do not hold the speaking token. The audit trail opens when you hold the token or the room leaves its active phase.");
+      }
+      if (room.phase === "discussion" && room.steer_until > 0
+        && this.now() >= room.steer_until && room.read_through === null) {
+        requireBus(false, "The token has moved on: this round was skipped while you were busy. Wait for your next turn.");
+      }
+      return this.all("SELECT seq, turn, kind, author, text, time FROM event WHERE room_id=? AND seq>? ORDER BY seq LIMIT ?",
+        room.id, after, limit);
+    });
+  }
+
   discussionAfter(id, from, count) {
     return this.all(`SELECT seq, kind, author, text FROM event
       WHERE room_id=? AND seq>? AND kind IN (${inspectedKinds}) ORDER BY seq LIMIT ?`, id, from, count);
@@ -672,6 +715,11 @@ class Bus {
     return this.write(() => {
       const member = this.membership(session, id);
       const room = this.room(member.room_id);
+      // A departed session keeps archive access to closed rooms, but an open
+      // room never serves its discussion body to a former member — not even
+      // during waits, pauses or sleep, and not through an explicit room id.
+      requireBus(member.live === 1 || room.phase === "closed",
+        "You left this room; its open discussion is only visible to seated members. Start your own room, or ask a seated peer to relay.");
       const active = activePhase(room.phase);
       const yours = active && room.position === member.position;
       if (turn !== undefined) requireBus(yours && turn === room.turn, "That turn has ended or belongs to another participant.");
@@ -892,9 +940,28 @@ class Bus {
     // after this settlement can no longer be matched to anything.
     this.run("UPDATE member SET round_since=0, steer_attempt=0 WHERE room_id=? AND position=?",
       room.id, member.position);
+    // The wake budget: busy, timeout and interrupted rounds all count as
+    // unfinished, per member and per revision. Every other outcome proves the
+    // member responded and resets the run. A revision move invalidates the
+    // run by itself (the revision rides in wake_streak_revision), so new
+    // speech needs no explicit reset.
+    if (outcome === "busy" || outcome === "timeout") {
+      const streak = member.wake_streak_revision === room.high_water ? member.wake_streak + 1 : 1;
+      this.run("UPDATE member SET wake_streak=?, wake_streak_revision=? WHERE room_id=? AND position=?",
+        streak, room.high_water, room.id, member.position);
+    } else if (member.wake_streak !== 0) {
+      this.run("UPDATE member SET wake_streak=0, wake_streak_revision=0 WHERE room_id=? AND position=?",
+        room.id, member.position);
+    }
     const seq = this.append(room.id, room.turn, outcome, member.name);
     this.advance(room, outcome);
     return seq;
+  }
+
+  // Whether this member's wake budget is spent for the room's current
+  // revision: its turns are skipped without a wake until something moves.
+  wakeBudgetSpent(room, member) {
+    return member.wake_streak_revision === room.high_water && member.wake_streak >= wakeRetryLimit;
   }
 
   advance(room, outcome) {
@@ -1046,8 +1113,11 @@ class Bus {
       const hasCurrentVote = member.ignored_revision === room.high_water;
       const withdrewVote = reconsider && hasCurrentVote;
       const busyUntil = busySeconds === undefined ? member.busy_until : busySeconds === 0 ? 0 : this.now() + busySeconds * 1000;
-      this.run("UPDATE member SET busy_until=?, ignored_revision=? WHERE room_id=? AND position=?",
+      // Reconsidering is the explicit resume that re-arms a parked member's
+      // wake budget for the current revision.
+      this.run("UPDATE member SET busy_until=?, ignored_revision=?, wake_streak=?, wake_streak_revision=? WHERE room_id=? AND position=?",
         busyUntil, reconsider ? null : member.ignored_revision,
+        reconsider ? 0 : member.wake_streak, reconsider ? 0 : member.wake_streak_revision,
         member.room_id, member.position);
       if (withdrewVote) this.append(room.id, room.turn, "vote_retracted", member.name);
       if (busyUntil > this.now() && room.position === member.position && activePhase(room.phase)
@@ -1452,6 +1522,14 @@ class Bus {
         this.finishWithoutSpeech(room, member, "already_ignored");
         return null;
       }
+      // The wake budget is spent for this revision: skip the turn without a
+      // model wake. The streak keeps counting so the skip persists across
+      // reloads and instances until the revision moves or the member
+      // explicitly reconsiders.
+      if (this.wakeBudgetSpent(room, member)) {
+        this.finishWithoutSpeech(room, member, "busy");
+        return null;
+      }
       // A session the user explicitly stopped is never woken or steered, no
       // matter what the host reports: the round ends here until a new
       // execution starts for it.
@@ -1600,9 +1678,14 @@ class Bus {
       }
       const attempt = room.wake_attempts + 1;
       const offer = includeDelta ? this.wakeOffer(room, member) : null;
+      // The wake preview rides on the same snapshot as the claim: the runtime
+      // must never look the snippet up later, or a speech committed by
+      // another instance between the claim and the send would leak into the
+      // old turn's notice.
+      const snippet = this.recentSnippet(room.id);
       this.run("UPDATE room SET wake_claimed=?, wake_attempts=?, wake_lease_until=? WHERE id=?",
         retryable ? 0 : 1, attempt, retryable ? Math.min(room.deadline, now + wakeLeaseMs) : 0, id);
-      return offer ? { attempt, offer } : { attempt };
+      return offer ? { attempt, offer, snippet } : { attempt, snippet };
     });
   }
 
@@ -1673,6 +1756,7 @@ class Bus {
         const blocked = new Set(JSON.parse(room.blocked_sessions ?? "[]"));
         const ready = room.phase === "waiting" && blocked.has(member.session_id)
           && member.busy_until <= this.now() && member.interrupted_since === 0
+          && !this.wakeBudgetSpent(room, member)
           && !(lastExecution !== undefined && lastExecution < member.last_execution);
         if (ready) {
           this.append(room.id, room.turn, "resumed", member.name, "participant_available");
