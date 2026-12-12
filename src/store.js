@@ -8,7 +8,7 @@ export const limits = { members: 8, topic: 4000, speech: 6000, page: 3 };
 // users or models choosing a budget. This just stops an endless loop burning
 // tokens if nobody ever converges.
 export const maxRoundsFuse = 1000;
-export const schemaVersion = 26;
+export const schemaVersion = 27;
 const inspectedKinds = "'topic','speech'";
 const wakeLeaseMs = 8_000;
 const speakerGraceMs = 1_200;
@@ -322,6 +322,27 @@ class Bus {
             SELECT RAISE(ABORT, 'legacy probe_at writes are fenced after the upgrade');
           END`);
         this.db.exec("PRAGMA user_version=26");
+      }
+      if (schema < 27) {
+        // A v22 probe whose watermark check fails skips the write entirely
+        // and returns false; the v22 scheduler then calls recheckParked /
+        // leaveExpiredUnavailable anyway, bypassing the fence. Reset the
+        // legacy watermark to zero: a v22 millisecond timestamp is always
+        // above zero, so its write is always attempted and the trigger
+        // aborts the transaction before the follow-up calls run. The
+        // counter absorbs any legacy value first, then the field is zeroed
+        // and the fence reinstalled, all in this one transaction.
+        this.db.exec("DROP TRIGGER IF EXISTS reject_legacy_probe_write");
+        const { top } = this.get("SELECT COALESCE(MAX(probe_at), 0) AS top FROM member");
+        this.run("UPDATE probe_seq SET seq = MAX(seq, ?)", top);
+        this.run("UPDATE member SET probe_at=0");
+        this.db.exec(`CREATE TRIGGER reject_legacy_probe_write
+          AFTER UPDATE OF probe_at ON member
+          WHEN NEW.probe_at != OLD.probe_at
+          BEGIN
+            SELECT RAISE(ABORT, 'legacy probe_at writes are fenced after the upgrade');
+          END`);
+        this.db.exec("PRAGMA user_version=27");
       }
   }
 
