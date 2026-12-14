@@ -8,7 +8,7 @@ export const limits = { members: 8, topic: 4000, speech: 6000, page: 3 };
 // users or models choosing a budget. This just stops an endless loop burning
 // tokens if nobody ever converges.
 export const maxRoundsFuse = 1000;
-export const schemaVersion = 29;
+export const schemaVersion = 30;
 const inspectedKinds = "'topic','speech'";
 const wakeLeaseMs = 8_000;
 const speakerGraceMs = 1_200;
@@ -380,6 +380,21 @@ class Bus {
           this.db.exec("ALTER TABLE member ADD COLUMN steer_turn INTEGER NOT NULL DEFAULT 0");
         }
         this.db.exec("PRAGMA user_version=29");
+      }
+      if (schema < 30) {
+        // v29 added steer_turn with DEFAULT 0: an active unread steer window
+        // registered before the upgrade lost its turn binding, so dispatch
+        // bypassed the open window and either skipped a busy holder early or
+        // woke an idle one again. Backfill the binding only for a verifiably
+        // active window on the room's current holder; historical steer_since
+        // values on unrelated turns stay untouched.
+        const active = this.all(`SELECT id, turn, position FROM room
+          WHERE phase='discussion' AND steer_until > 0 AND read_through IS NULL`);
+        for (const room of active) {
+          this.run(`UPDATE member SET steer_turn=? WHERE room_id=? AND position=?
+            AND steer_since > 0`, room.turn, room.id, room.position);
+        }
+        this.db.exec("PRAGMA user_version=30");
       }
   }
 

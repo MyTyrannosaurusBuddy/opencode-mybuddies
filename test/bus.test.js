@@ -4709,7 +4709,7 @@ test("a v16 database upgrades to v20 and keeps its data", async (t) => {
     legacy.close();
   }
   const migrated = await fx.open();
-  assert.equal(migrated.get("PRAGMA user_version").user_version, 29);
+  assert.equal(migrated.get("PRAGMA user_version").user_version, 30);
   const columns = migrated.all("PRAGMA table_info(member)").map((column) => column.name);
   for (const column of ["round_since", "steer_attempt", "last_execution", "interrupted_execution"]) {
     assert.ok(columns.includes(column), column);
@@ -5168,7 +5168,7 @@ test("upgrading from v22 continues the probe sequence above the old watermark", 
   // The upgrade must rebuild a counter above the old watermark and keep the
   // absence timer: the first probe after upgrading advances the room.
   const upgraded = await fx.open();
-  assert.equal(upgraded.get("PRAGMA user_version").user_version, 29);
+  assert.equal(upgraded.get("PRAGMA user_version").user_version, 30);
   assert.ok(upgraded.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u > 0);
   const seq = upgraded.claimProbeSeq();
   assert.ok(seq > watermark, `${seq} vs ${watermark}`);
@@ -5267,7 +5267,7 @@ test("the migration boundary fences a delayed legacy probe write", async (t) => 
   bus.close();
   // Reopen to migrate, as the newer build of an overlapping instance would.
   const upgraded = await fx.open();
-  assert.equal(upgraded.get("PRAGMA user_version").user_version, 29);
+  assert.equal(upgraded.get("PRAGMA user_version").user_version, 30);
   const turn = upgraded.room(room).turn;
   const timer = () => upgraded.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u;
   assert.ok(timer() > 0);
@@ -5302,7 +5302,7 @@ test("a v22 probe cannot resume the wait or restart the absence after the upgrad
   bus.db.exec("PRAGMA user_version=22");
   bus.close();
   const upgraded = await fx.open();
-  assert.equal(upgraded.get("PRAGMA user_version").user_version, 29);
+  assert.equal(upgraded.get("PRAGMA user_version").user_version, 30);
   // The migration zeroed the legacy watermark: a v22 millisecond timestamp
   // always passes its own check, so its guarded write is attempted — and
   // aborted before the scheduler can reach recheckParked or
@@ -5339,7 +5339,7 @@ test("an already-migrated v26 database resets the legacy watermark on upgrade", 
   bus.db.exec("PRAGMA user_version=26");
   bus.close();
   const upgraded = await fx.open();
-  assert.equal(upgraded.get("PRAGMA user_version").user_version, 29);
+  assert.equal(upgraded.get("PRAGMA user_version").user_version, 30);
   assert.equal(upgraded.get("SELECT probe_at AS p FROM member WHERE room_id=? AND name='B'", room).p, 0);
   assert.ok(upgraded.get("SELECT seq FROM probe_seq").seq >= 999);
   assert.throws(() => upgraded.run(
@@ -5679,4 +5679,98 @@ test("one expired steer charges once and B recovers when idle", async (t) => {
     await runtime2.tick();
   }
   assert.ok(wakes.includes("B"), JSON.stringify(wakes));
+});
+
+test("upgrading during an open steer window keeps the holder bound to its turn", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  const steers = [];
+  const runtime = createRuntime(bus, {
+    state: async (id) => (id === "B" ? { state: "busy", busySince: 9_999 } : { state: "idle" }),
+    feedback: async (id) => { steers.push(id); },
+  });
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  fx.advance(300);
+  await runtime.tick();
+  assert.ok(steers.length === 1, JSON.stringify(steers));
+  const steerTurn = bus.get("SELECT steer_turn AS t FROM member WHERE room_id=? AND name='B'", room).t;
+  assert.equal(steerTurn, 2);
+  // Downgrade to a real v28 shape (no v29 columns) and close.
+  bus.db.exec("ALTER TABLE member DROP COLUMN steer_turn");
+  bus.db.exec("ALTER TABLE member DROP COLUMN wake_charged_turn");
+  bus.db.exec("PRAGMA user_version=28");
+  bus.close();
+  const upgraded = await fx.open();
+  assert.equal(upgraded.get("PRAGMA user_version").user_version, 30);
+  // The active window on the current holder got its turn binding back.
+  assert.equal(upgraded.get("SELECT steer_turn AS t FROM member WHERE room_id=? AND name='B'", room).t, 2);
+  // The same busy execution still holds turn 2 and can read.
+  const runtime2 = createRuntime(upgraded, {
+    state: async (id) => (id === "B" ? { state: "busy", busySince: 9_999 } : { state: "idle" }),
+    feedback: async () => {},
+  });
+  fx.advance(300);
+  await runtime2.tick();
+  assert.equal(upgraded.room(room).phase, "discussion");
+  assert.equal(upgraded.room(room).turn, 2);
+  const page = upgraded.read("B", { room, turn: 2 });
+  assert.ok(page.entries.length >= 0);
+});
+
+test("upgrading during an open steer window does not wake an idle holder twice", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  const steers = [];
+  const runtime = createRuntime(bus, {
+    state: async (id) => (id === "B" ? { state: "busy", busySince: 9_999 } : { state: "idle" }),
+    feedback: async (id) => { steers.push(id); },
+  });
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  fx.advance(300);
+  await runtime.tick();
+  assert.ok(steers.length === 1, JSON.stringify(steers));
+  bus.db.exec("ALTER TABLE member DROP COLUMN steer_turn");
+  bus.db.exec("ALTER TABLE member DROP COLUMN wake_charged_turn");
+  bus.db.exec("PRAGMA user_version=28");
+  bus.close();
+  const upgraded = await fx.open();
+  // B reports idle after the upgrade: the confirmed notice is still in the
+  // inbox, so no second wake may go out on the same turn.
+  const wakes = [];
+  const runtime2 = createRuntime(upgraded, {
+    state: async () => ({ state: "idle" }),
+    wake: async (task) => { wakes.push(task.name); },
+  });
+  fx.advance(300);
+  await runtime2.tick();
+  assert.equal(wakes.includes("B"), false, JSON.stringify(wakes));
+  assert.equal(upgraded.room(room).turn, 2);
+});
+
+test("a stale steer without an open window keeps no turn binding after the upgrade", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  const runtime = createRuntime(bus, {
+    state: async (id) => (id === "B" ? { state: "busy", busySince: 9_999 } : { state: "idle" }),
+    feedback: async () => {},
+  });
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  fx.advance(300);
+  await runtime.tick();
+  // The window settles (expires unread): steer_until clears, steer_since
+  // stays as the settled-execution marker.
+  fx.advance(10_100);
+  await runtime.tick();
+  assert.equal(bus.get("SELECT steer_since AS s FROM member WHERE room_id=? AND name='B'", room).s, 9_999);
+  assert.equal(bus.room(room).steer_until, 0);
+  bus.db.exec("ALTER TABLE member DROP COLUMN steer_turn");
+  bus.db.exec("ALTER TABLE member DROP COLUMN wake_charged_turn");
+  bus.db.exec("PRAGMA user_version=28");
+  bus.close();
+  const upgraded = await fx.open();
+  // No open window: the historical steer_since must not be promoted.
+  assert.equal(upgraded.get("SELECT steer_turn AS t FROM member WHERE room_id=? AND name='B'", room).t, 0);
 });
