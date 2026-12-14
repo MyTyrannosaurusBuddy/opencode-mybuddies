@@ -5870,7 +5870,7 @@ test("a stall notice is skipped once the room resumed or the recipient started b
   assert.equal(notified.length, 0, JSON.stringify(notified));
 });
 
-test("a wake notice says when the turn expires", async (t) => {
+test("a wake notice states the expiry and the real limits of an extension", async (t) => {
   const fx = await fixture(t);
   const { bus } = fx;
   const { room } = start(bus, ["A", "B", "C"]);
@@ -5882,6 +5882,168 @@ test("a wake notice says when the turn expires", async (t) => {
   assert.equal(speak(bus, "A", "Opening").holder, "B");
   await runtime.tick();
   assert.equal(seen.length, 1);
-  assert.match(seen[0], /This turn expires in about \d+ seconds/);
-  assert.match(seen[0], /commit what you have rather than losing the turn/);
+  assert.match(seen[0], /This turn expires in about \d+ seconds — commit before then/);
+  assert.match(seen[0], /only while the host reports it as running/);
+  assert.match(seen[0], /at most 30 minutes/);
+  assert.match(seen[0], /a late contribution is lost/);
+});
+
+test("a host that cannot report a running execution times the turn out at the deadline", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = bus.start({ members: roster(["A", "B", "C"]), topic: "T", maxRounds: 4, turnMs: 300_000 });
+  let busy = false;
+  const runtime = createRuntime(bus, {
+    state: async () => ({ state: busy ? "busy" : "idle" }),
+    wake: async () => {},
+  });
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  await runtime.tick();
+  // No isRunning/runningSince: the deadline branch never asks, so the turn
+  // ends at the deadline even though B is still executing.
+  busy = true;
+  fx.advance(300_001);
+  await runtime.tick();
+  assert.equal(bus.room(room).turn, 3);
+  assert.equal(bus.history(room).at(-1).kind, "timeout");
+});
+
+test("a running execution keeps the turn only up to the long-thought cap", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = bus.start({ members: roster(["A", "B", "C"]), topic: "T", maxRounds: 4, turnMs: 300_000 });
+  let busy = false;
+  const runtime = createRuntime(bus, {
+    state: async () => (busy ? { state: "busy", busySince: 9_999 } : { state: "idle" }),
+    isRunning: () => busy,
+    runningSince: () => 9_999,
+    wake: async () => {},
+  });
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  await runtime.tick();
+  busy = true;
+  fx.advance(300_001);
+  await runtime.tick();
+  // The running execution still holds the turn just past the deadline.
+  assert.equal(bus.room(room).turn, 2);
+  fx.advance(1_800_001);
+  await runtime.tick();
+  // Past the cap the token moves on even though B is still executing.
+  assert.equal(bus.room(room).turn, 3);
+});
+
+test("a stall notice loses to a release on the same tick", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  const notified = [];
+  let idle = false;
+  const runtime = createRuntime(bus, {
+    resumelessNotify: true,
+    state: async (id) => (idle || id === "A" ? { state: "idle" } : { state: "busy", busySince: 9_000 }),
+    wake: async () => {},
+    notify: async (id, text, description, options) => { notified.push({ id, text, messageId: options?.messageId }); },
+  });
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  bus.dispatch(room, 2, "busy");
+  bus.dispatch(room, 3, "busy");
+  bus.dispatch(room, bus.room(room).turn, "idle");
+  assert.equal(bus.room(room).phase, "waiting");
+  fx.advance(stallNoticeMs + 1);
+  // The blockers report idle on the very tick that is due for a reminder: the
+  // probe releases the room, and the reminder must lose to it.
+  idle = true;
+  await runtime.tick();
+  assert.equal(bus.room(room).phase, "discussion");
+  assert.equal(notified.length, 0, JSON.stringify(notified));
+});
+
+test("a pause and resume of one wait keeps a single reminder", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  const notified = [];
+  const runtime = createRuntime(bus, {
+    resumelessNotify: true,
+    state: async (id) => (id === "A" ? { state: "idle" } : { state: "busy", busySince: 9_000 }),
+    wake: async () => {},
+    notify: async (id, text, description, options) => { notified.push({ id, text, messageId: options?.messageId }); },
+  });
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  bus.dispatch(room, 2, "busy");
+  bus.dispatch(room, 3, "busy");
+  bus.dispatch(room, bus.room(room).turn, "idle");
+  assert.equal(bus.room(room).phase, "waiting");
+  fx.advance(stallNoticeMs + 1);
+  await runtime.tick();
+  assert.equal(notified.length, 1, JSON.stringify(notified));
+  const firstId = notified[0].messageId;
+  for (let i = 0; i < 3; i += 1) {
+    bus.control("A", { room, action: "pause" });
+    bus.control("A", { room, action: "resume" });
+    fx.advance(100);
+    await runtime.tick();
+  }
+  // The same wait, the same blockers: one reminder under one message id.
+  assert.equal(notified.length, 1, JSON.stringify(notified));
+  assert.equal(notified[0].messageId, firstId);
+});
+
+test("overlapping ticks send one reminder per wait", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  const notified = [];
+  const runtime = createRuntime(bus, {
+    resumelessNotify: true,
+    state: async (id) => (id === "A" ? { state: "idle" } : { state: "busy", busySince: 9_000 }),
+    wake: async () => {},
+    notify: async (id, text, description, options) => {
+      // A slow host call must not let a second tick send the same reminder.
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      notified.push({ id, messageId: options?.messageId });
+    },
+  });
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  bus.dispatch(room, 2, "busy");
+  bus.dispatch(room, 3, "busy");
+  bus.dispatch(room, bus.room(room).turn, "idle");
+  fx.advance(stallNoticeMs + 1);
+  await Promise.all([runtime.tick(), runtime.tick(), runtime.tick()]);
+  assert.equal(notified.length, 1, JSON.stringify(notified));
+});
+
+test("a genuinely new wait earns its own reminder", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  const notified = [];
+  const runtime = createRuntime(bus, {
+    resumelessNotify: true,
+    state: async (id) => (id === "A" ? { state: "idle" } : { state: "busy", busySince: 9_000 }),
+    wake: async () => {},
+    notify: async (id, text, description, options) => { notified.push({ id, messageId: options?.messageId }); },
+  });
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  bus.dispatch(room, 2, "busy");
+  bus.dispatch(room, 3, "busy");
+  bus.dispatch(room, bus.room(room).turn, "idle");
+  fx.advance(stallNoticeMs + 1);
+  await runtime.tick();
+  assert.equal(notified.length, 1, JSON.stringify(notified));
+  // The wait is released and the room parks again: a new waiting event.
+  bus.recheckParked(room, bus.room(room).turn, "B");
+  assert.equal(bus.room(room).phase, "discussion");
+  bus.dispatch(room, bus.room(room).turn, "busy");
+  bus.dispatch(room, bus.room(room).turn, "busy");
+  bus.dispatch(room, bus.room(room).turn, "idle");
+  assert.equal(bus.room(room).phase, "waiting");
+  // The new wait has not earned thirty minutes yet.
+  fx.advance(1_000);
+  await runtime.tick();
+  assert.equal(notified.length, 1, JSON.stringify(notified));
+  fx.advance(stallNoticeMs);
+  await runtime.tick();
+  assert.equal(notified.length, 2, JSON.stringify(notified));
+  assert.notEqual(notified[1].messageId, notified[0].messageId);
 });

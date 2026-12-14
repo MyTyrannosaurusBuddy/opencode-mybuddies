@@ -20,6 +20,7 @@ const resumedGraceMs = 10_000;
 // A woken long thinker is held past its deadline for at most this long before
 // the round moves on.
 const longThoughtCapMs = 30 * 60_000;
+export { longThoughtCapMs };
 // A busy holder gets this long to pick the token up (via mybuddies_read) from
 // within its running work before the turn is skipped as busy.
 export const busySteerWindowMs = 180_000;
@@ -474,12 +475,14 @@ class Bus {
     return this.all("SELECT id, turn, reason FROM room WHERE phase='sleeping'");
   }
 
-  // Waiting rooms with the moment their current wait began: a room parked on
-  // the same blockers for a long time is invisible to the members who are not
-  // blocking it, because parking notifies nobody.
+  // Waiting rooms with the identity of their current wait: the newest waiting
+  // event carries the seq and time that both the reminder timing and its
+  // message id derive from, so a pause/resume of the same wait never earns a
+  // second reminder and a genuinely new wait always does.
   waitingRooms() {
     return this.all(`SELECT r.id, r.turn, r.blocked_sessions,
-      (SELECT MAX(time) FROM event e WHERE e.room_id=r.id AND e.kind='waiting') AS since
+      (SELECT e.seq FROM event e WHERE e.room_id=r.id AND e.kind='waiting' ORDER BY e.seq DESC LIMIT 1) AS wait_seq,
+      (SELECT e.time FROM event e WHERE e.room_id=r.id AND e.kind='waiting' ORDER BY e.seq DESC LIMIT 1) AS wait_time
       FROM room r WHERE r.phase='waiting' AND r.blocked_sessions IS NOT NULL`);
   }
 
