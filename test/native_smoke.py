@@ -11,12 +11,24 @@ import re
 import socket
 import sqlite3
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import time
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
+
+# The fixture runs in a directory with non-ASCII characters. A console that
+# cannot encode them (a cp1252 Windows runner) used to raise UnicodeEncodeError
+# from the diagnostics printer, hiding the very failure it was reporting.
+for _stream in (sys.stdout, sys.stderr):
+    _reconfigure = getattr(_stream, "reconfigure", None)
+    if _reconfigure is not None:
+        try:
+            _reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
 
 ROOT = Path(__file__).resolve().parents[1]
 TOPIC = "Compare two options for a local cache."
@@ -459,18 +471,16 @@ def exercise(binary, version, scenario, directory, model_port):
             print(f"--- project: {project} ---")
             print(f"--- TEMP={os.environ.get('TEMP')!r} TMP={os.environ.get('TMP')!r} ---")
 
-        process = boot(start_recovery_case)
-        try:
+        def await_plugin(process):
+            # A fresh runner occasionally boots a server that never answers HTTP
+            # (the log shows the listening banner but connections time out), and
+            # a loaded runner can be slow to load the plugin. Restart it once:
+            # the second boot reliably serves, and the room is still empty.
+            timeout = 140 if version == 1 else 60
             try:
-                retry(plugin_ready, 140 if version == 1 else 20)
+                retry(plugin_ready, timeout)
+                return process
             except AssertionError:
-                if version != 1:
-                    report_boot_failure()
-                    raise
-                # OpenCode 1's Bun runtime occasionally never answers HTTP
-                # after its first boot on fresh runners (the log shows the
-                # listening banner but connections time out). Restart it once:
-                # the second boot reliably serves, and the room is empty.
                 process.terminate()
                 try:
                     process.wait(timeout=30)
@@ -479,10 +489,15 @@ def exercise(binary, version, scenario, directory, model_port):
                 time.sleep(2)
                 process = boot(start_recovery_case)
                 try:
-                    retry(plugin_ready, 140)
+                    retry(plugin_ready, timeout)
                 except AssertionError:
                     report_boot_failure()
                     raise
+                return process
+
+        process = boot(start_recovery_case)
+        try:
+            process = await_plugin(process)
             if version == 1:
                 owner = api("/session", {"title": "Opener"})["id"]
                 api(f"/session/{owner}/prompt_async", {
