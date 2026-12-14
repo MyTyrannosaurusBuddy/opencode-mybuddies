@@ -474,6 +474,15 @@ class Bus {
     return this.all("SELECT id, turn, reason FROM room WHERE phase='sleeping'");
   }
 
+  // Waiting rooms with the moment their current wait began: a room parked on
+  // the same blockers for a long time is invisible to the members who are not
+  // blocking it, because parking notifies nobody.
+  waitingRooms() {
+    return this.all(`SELECT r.id, r.turn, r.blocked_sessions,
+      (SELECT MAX(time) FROM event e WHERE e.room_id=r.id AND e.kind='waiting') AS since
+      FROM room r WHERE r.phase='waiting' AND r.blocked_sessions IS NOT NULL`);
+  }
+
   hasLiveMembership(session) {
     return Boolean(this.get("SELECT 1 FROM member WHERE session_id=? AND live=1", session));
   }
@@ -650,6 +659,12 @@ class Bus {
     } else if (room.phase === "closed") {
       guidance = "The room is closed and its log preserved. Start a new discussion whenever you like.";
     }
+    // Each member's real last contribution: an off-turn interjection leaves the
+    // read cursor where it was (the member must still read the peers it has not
+    // confirmed), so the cursor alone would claim the member never posted.
+    const contributed = new Map(this.all(
+      `SELECT author, MAX(seq) AS seq FROM event WHERE room_id=? AND kind IN (${inspectedKinds}) GROUP BY author`, id)
+      .map((row) => [row.author, row.seq]));
     return {
       room: id, phase: room.phase, turn: room.turn, reason: room.reason,
       hostSpectates: Boolean(room.host_spectates),
@@ -669,7 +684,7 @@ class Bus {
         creationError: room.start_error,
       } : {}),
       members: roster.map(({ session_id, name, busy_until, cursor, ignored_revision, live }) =>
-        ({ session: session_id, name, busyUntil: busy_until, lastSpeech: cursor,
+        ({ session: session_id, name, busyUntil: busy_until, lastSpeech: contributed.get(name) ?? cursor,
           left: live === 0,
           ...(ignored_revision !== undefined ? { ignoredCurrentRevision: ignored_revision === room.high_water } : {}) })),
     };

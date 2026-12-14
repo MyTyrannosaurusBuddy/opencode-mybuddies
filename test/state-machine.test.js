@@ -23,7 +23,7 @@ function verify(bus, status, counts) {
   const events = bus.history(status.room, 0, 500);
   const voters = new Set();
   const completed = new Set();
-  const speakers = new Map();
+  const contributions = new Map();
   let revision = 0;
   let inWait = false;
   let inPaused = false;
@@ -51,6 +51,9 @@ function verify(bus, status, counts) {
     if (event.kind === "topic" || event.kind === "speech") {
       revision = event.seq;
       voters.clear();
+      // lastSpeech reports the member's real last contribution, on-turn or
+      // off-turn; the read cursor is a separate thing.
+      contributions.set(event.author, event.seq);
     }
     if (event.kind === "speech") voters.add(event.author);
     // A wake topic is the waker's stance on the new revision it just opened:
@@ -58,7 +61,6 @@ function verify(bus, status, counts) {
     // The spectating host never votes even when it wakes the room.
     if (event.kind === "topic" && index > 0 && events[index - 1].kind === "sleep") {
       const hostName = status.hostSpectates ? status.members[0]?.name : null;
-      speakers.set(event.author, event.seq);
       if (event.author !== hostName) voters.add(event.author);
     }
     // An interjection from within a wait voices the revision without advancing
@@ -68,7 +70,6 @@ function verify(bus, status, counts) {
       if (event.author !== hostName) voters.add(event.author);
       if (!inPaused) inWait = false;
     }
-    if (event.kind === "speech" || event.kind === "summary") speakers.set(event.author, event.seq);
     if (event.kind === "ignore_me") voters.add(event.author);
     if (event.kind === "vote_retracted") voters.delete(event.author);
     if (event.kind === "already_ignored") assert.ok(voters.has(event.author), "a skip needs a valid vote");
@@ -83,8 +84,8 @@ function verify(bus, status, counts) {
     if (member.ignoredCurrentRevision !== voters.has(member.name)) {
       throw new Error(`member ${member.name} ignored=${member.ignoredCurrentRevision} inVoters=${voters.has(member.name)} events=${JSON.stringify(events.map((e) => `${e.kind}(${e.author})`))}`);
     }
-    if (member.lastSpeech !== (speakers.get(member.name) ?? 0)) {
-      throw new Error(`member ${member.name} lastSpeech=${member.lastSpeech} inSpeakers=${speakers.get(member.name) ?? 0} events=${JSON.stringify(events.map((e) => `${e.kind}(${e.author})`))}`);
+    if (member.lastSpeech !== (contributions.get(member.name) ?? 0)) {
+      throw new Error(`member ${member.name} lastSpeech=${member.lastSpeech} inContributions=${contributions.get(member.name) ?? 0} events=${JSON.stringify(events.map((e) => `${e.kind}(${e.author})`))}`);
     }
   }
   const active = status.phase === "discussion" || status.phase === "summary";

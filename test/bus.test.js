@@ -9,7 +9,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { openBus, projectDirectory, unavailableGraceMs, wakeRetryLimit } from "../src/store.js";
-import { createRuntime, wakeText } from "../src/runtime.js";
+import { createRuntime, stallNoticeMs, wakeText } from "../src/runtime.js";
 import { v2Host } from "../src/index.js";
 
 const runNode = promisify(execFile);
@@ -101,12 +101,15 @@ test("a page can be replayed after progress is persisted, without advancing the 
   const reopened = await fx.open();
   assert.deepEqual(reopened.read("A", { room, turn, after: first.nextAfter }), second);
   assert.throws(() => reopened.read("A", { room, turn, after: 8 }), /Use after=6/);
-  assert.equal(reopened.status("A").members[0].lastSpeech, 0);
+  // Reading never advances the read cursor; lastSpeech reports the member's
+  // real last contribution instead (the host posts above).
+  assert.equal(reopened.membership("A").cursor, 0);
+  assert.equal(reopened.status("A").members[0].lastSpeech, 9);
   assert.equal(reopened.read("A", { room, turn, after: second.nextAfter }).more, false);
   assert.equal(reopened.say("A", { room, turn, text: "Ready" }).published, 10);
 });
 
-test("pass and busy preserve last-speech cursor and cannot produce all_ignored", async (t) => {
+test("pass and busy preserve the read cursor and cannot produce all_ignored", async (t) => {
   const { bus } = await fixture(t);
   const { room } = start(bus, ["A", "B"]);
   assert.equal(bus.membershipState("A"), "live");
@@ -116,7 +119,10 @@ test("pass and busy preserve last-speech cursor and cannot produce all_ignored",
   bus.availability("B", { room, busySeconds: 20 });
   assert.equal(bus.status("A").turn, 3);
   assert.equal(bus.status("A").phase, "waiting");
-  assert.equal(bus.status("A").members[0].lastSpeech, 0);
+  // A never spoke on its turn, so its read cursor stays at 0 while its real
+  // last contribution is the opening topic it authored.
+  assert.equal(bus.membership("A").cursor, 0);
+  assert.equal(bus.status("A").members[0].lastSpeech, 1);
   assert.equal(bus.control("A", { room, action: "resume" }).phase, "discussion");
   assert.equal(readAll(bus, "A")[0].seq, 1);
   bus.pass("A", { room, turn: 4, outcome: "pass" });
@@ -1300,13 +1306,22 @@ test("wake notices render the discussion for people and carry the receipt", () =
   assert.match(text, /Receipt: abc-123/);
 });
 
-test("wake notices without a delta still show the latest discussion", () => {
+test("wake notices without a delta show the newest entry as an explicit preview", () => {
   const text = wakeText(
     { name: "dev", id: "room-1", turn: 3, phase: "discussion" },
     null,
     { seq: 2, kind: "speech", author: "reviewer", text: "TTL wins." },
   );
-  assert.match(text, /Latest from the discussion:\nreviewer: TTL wins\./);
+  assert.match(text, /Preview of the newest entry only/);
+  assert.match(text, /call mybuddies_read for all of it/);
+  assert.match(text, /reviewer: TTL wins\./);
+  // A truncated preview says so, so nobody mistakes it for the full entry.
+  const long = wakeText(
+    { name: "dev", id: "room-1", turn: 3, phase: "discussion" },
+    null,
+    { seq: 2, kind: "speech", author: "reviewer", text: "x".repeat(500) },
+  );
+  assert.match(long, /x{400}…/);
 });
 
 test("the bus records its project path and prunes all closed rooms in one pass", async (t) => {
@@ -5773,4 +5788,100 @@ test("a stale steer without an open window keeps no turn binding after the upgra
   const upgraded = await fx.open();
   // No open window: the historical steer_since must not be promoted.
   assert.equal(upgraded.get("SELECT steer_turn AS t FROM member WHERE room_id=? AND name='B'", room).t, 0);
+});
+
+test("an off-turn contributor's status reports its real last contribution", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  // A posts off-turn while B holds the token. Its read cursor stays put (it
+  // must still read the peers it has not confirmed), but its status must never
+  // claim it did not post — that is what made a real model withhold content.
+  const cursorBefore = bus.membership("A").cursor;
+  bus.say("A", { room, text: "A的插播" });
+  const last = bus.get(`SELECT MAX(seq) AS seq FROM event WHERE room_id=?
+    AND author='A' AND kind IN ('topic','speech')`, room).seq;
+  const me = bus.status("A").members.find((member) => member.name === "A");
+  assert.equal(me.lastSpeech, last);
+  assert.ok(last > cursorBefore, `${last} vs ${cursorBefore}`);
+  assert.equal(bus.membership("A").cursor, cursorBefore);
+  // A member that never contributed keeps its cursor as the fallback.
+  const peer = bus.status("A").members.find((member) => member.name === "C");
+  assert.equal(peer.lastSpeech, 0);
+});
+
+test("a room parked on the same blockers notifies the members who are not blocking it", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  const notified = [];
+  const runtime = createRuntime(bus, {
+    resumelessNotify: true,
+    state: async (id) => (id === "A" ? { state: "idle" } : { state: "busy", busySince: 9_000 }),
+    wake: async () => {},
+    notify: async (id, text, description, options) => { notified.push({ id, text, notice: options?.notice }); },
+  });
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  // B and C block the wait; A already voted, so its turn is skipped as
+  // already_ignored and it would otherwise never learn the room is parked.
+  bus.dispatch(room, 2, "busy");
+  bus.dispatch(room, 3, "busy");
+  bus.dispatch(room, bus.room(room).turn, "idle");
+  assert.equal(bus.room(room).phase, "waiting");
+  await runtime.tick();
+  assert.equal(notified.length, 0, JSON.stringify(notified));
+  fx.advance(stallNoticeMs - 1_000);
+  await runtime.tick();
+  assert.equal(notified.length, 0, JSON.stringify(notified));
+  fx.advance(2_000);
+  await runtime.tick();
+  assert.deepEqual(notified.map((entry) => entry.id), ["A"]);
+  assert.match(notified[0].text, /waiting for B, C/);
+  assert.equal(notified[0].notice, "waiting");
+  // One notice per wait: later sweeps stay silent.
+  fx.advance(60_000);
+  await runtime.tick();
+  await runtime.tick();
+  assert.equal(notified.length, 1, JSON.stringify(notified));
+});
+
+test("a stall notice is skipped once the room resumed or the recipient started blocking", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  const notified = [];
+  const runtime = createRuntime(bus, {
+    resumelessNotify: true,
+    state: async (id) => (id === "A" ? { state: "idle" } : { state: "busy", busySince: 9_000 }),
+    wake: async () => {},
+    notify: async (id, text, description, options) => { notified.push({ id, text, notice: options?.notice }); },
+  });
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  bus.dispatch(room, 2, "busy");
+  bus.dispatch(room, 3, "busy");
+  bus.dispatch(room, bus.room(room).turn, "idle");
+  assert.equal(bus.room(room).phase, "waiting");
+  fx.advance(stallNoticeMs + 1_000);
+  // The room resumes before the sweep runs: nobody hears about a wait that is over.
+  bus.recheckParked(room, bus.room(room).turn, "B");
+  assert.equal(bus.room(room).phase, "discussion");
+  await runtime.tick();
+  assert.equal(notified.length, 0, JSON.stringify(notified));
+});
+
+test("a wake notice says when the turn expires", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  const seen = [];
+  const runtime = createRuntime(bus, {
+    state: async () => ({ state: "idle" }),
+    wake: async (task, text) => { seen.push(text); },
+  });
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  await runtime.tick();
+  assert.equal(seen.length, 1);
+  assert.match(seen[0], /This turn expires in about \d+ seconds/);
+  assert.match(seen[0], /commit what you have rather than losing the turn/);
 });

@@ -619,11 +619,13 @@ def exercise(binary, version, scenario, directory, model_port):
                     counts = {}
                     for name, session in member_ids().items():
                         history = api(f"/api/session/{session}/context")["data"]
-                        # Count wake and steer notices, excluding only the
-                        # bodyless convergence/asleep notices.
+                        # Count wake and steer notices, excluding the
+                        # bodyless notices that need no reply (convergence,
+                        # undermanned and stall notices).
                         counts[name] = sum(
                             1 for message in history
-                            if ((message.get("metadata") or {}).get("mybuddies") or {}).get("notice") != "asleep"
+                            if ((message.get("metadata") or {}).get("mybuddies") or {}).get("notice")
+                            not in {"asleep", "waiting"}
                             and bool((message.get("metadata") or {}).get("mybuddies")))
                     print(f"Native wake notifications by participant: {counts}")
                     assert counts == {"main": 1, "reviewer": 2, "skeptic": 1}, counts
