@@ -563,16 +563,25 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
       if (probes.length > 0) await Promise.allSettled(probes);
       // Re-read the wait after its probe: it may be over, and a re-park is a
       // new wait that must earn its own thirty minutes.
-      const fresh = bus.waitingRooms().find((entry) => entry.id === wait.id);
+      const fresh = bus.currentWait(wait.id);
       if (!fresh || fresh.wait_seq === null
         || bus.now() - fresh.wait_time < stallNoticeMs) return;
-      const blocked = new Set(JSON.parse(fresh.blocked_sessions));
       const roster = bus.members(fresh.id).filter((entry) => entry.live === 1);
-      const waitingFor = roster.filter((entry) => blocked.has(entry.session_id))
-        .map((entry) => entry.name).join(", ");
+      const blocked = new Set(JSON.parse(fresh.blocked_sessions));
       for (const member of roster.filter((entry) => !blocked.has(entry.session_id))) {
         const key = `${fresh.id}:${fresh.wait_seq}:${member.session_id}`;
         if (stallNotified.has(key)) continue;
+        // Re-validate before every send: an earlier recipient's await may have
+        // let the wait end, the blockers change, or this member leave. Stop on
+        // a changed wait, skip a recipient that is no longer eligible.
+        const current = bus.currentWait(fresh.id);
+        if (!current || current.wait_seq !== fresh.wait_seq) break;
+        const currentBlocked = new Set(JSON.parse(current.blocked_sessions));
+        const currentRoster = bus.members(fresh.id).filter((entry) => entry.live === 1);
+        const seated = currentRoster.find((entry) => entry.session_id === member.session_id);
+        if (!seated || currentBlocked.has(seated.session_id)) continue;
+        const waitingFor = currentRoster.filter((entry) => currentBlocked.has(entry.session_id))
+          .map((entry) => entry.name).join(", ");
         // Reserve before awaiting: overlapping ticks must not send twice.
         stallNotified.add(key);
         const messageId = `msg_${createHash("sha256")

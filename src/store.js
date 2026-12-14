@@ -486,6 +486,19 @@ class Bus {
       FROM room r WHERE r.phase='waiting' AND r.blocked_sessions IS NOT NULL`);
   }
 
+  // The current wait of one room, or null when it is not parked. The reminder
+  // sweep revalidates through this before every send, so a recipient can never
+  // be told about a wait that ended, blockers that changed, or a seat it no
+  // longer holds.
+  currentWait(id) {
+    const room = this.get(`SELECT id, turn, blocked_sessions FROM room
+      WHERE id=? AND phase='waiting' AND blocked_sessions IS NOT NULL`, id);
+    if (!room) return null;
+    const wait = this.get(`SELECT seq, time FROM event WHERE room_id=? AND kind='waiting'
+      ORDER BY seq DESC LIMIT 1`, id);
+    return { ...room, wait_seq: wait?.seq ?? null, wait_time: wait?.time ?? null };
+  }
+
   hasLiveMembership(session) {
     return Boolean(this.get("SELECT 1 FROM member WHERE session_id=? AND live=1", session));
   }

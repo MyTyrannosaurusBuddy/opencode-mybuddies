@@ -6047,3 +6047,87 @@ test("a genuinely new wait earns its own reminder", async (t) => {
   assert.equal(notified.length, 2, JSON.stringify(notified));
   assert.notEqual(notified[1].messageId, notified[0].messageId);
 });
+
+// Two eligible recipients, one blocker: A speaks, B votes, C is busy and A is
+// skipped, so the room waits on C with A and B both eligible for a reminder.
+async function twoRecipientStall(t) {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const other = await fx.open();
+  const { room } = start(bus, ["A", "B", "C"]);
+  const notified = [];
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  readAll(bus, "B");
+  bus.pass("B", { room, turn: 2, outcome: "ignore_me" });
+  bus.dispatch(room, 3, "busy");
+  bus.dispatch(room, bus.room(room).turn, "idle");
+  assert.equal(bus.room(room).phase, "waiting");
+  const turn = bus.room(room).turn;
+  fx.advance(stallNoticeMs + 1);
+  const runtime = createRuntime(bus, {
+    resumelessNotify: true,
+    state: async (id) => (id === "C" ? { state: "busy", busySince: 9_000 } : { state: "idle" }),
+    wake: async () => {},
+    notify: async (id, text, description, options) => {
+      notified.push({ id, text, messageId: options?.messageId });
+    },
+  });
+  return { fx, bus, other, room, turn, notified, runtime };
+}
+
+test("two recipients: the control delivers one reminder each", async (t) => {
+  const { runtime, notified } = await twoRecipientStall(t);
+  await runtime.tick();
+  assert.deepEqual(notified.map((entry) => entry.id), ["A", "B"]);
+});
+
+test("two recipients: a release during the first notice stops the second", async (t) => {
+  const { other, room, turn, notified, runtime } = await twoRecipientStall(t);
+  let released = false;
+  const base = runtime.host.notify;
+  runtime.host.notify = async (id, text, description, options) => {
+    await base(id, text, description, options);
+    if (!released) {
+      released = true;
+      await Promise.resolve();
+      other.recheckParked(room, turn, "C");
+    }
+  };
+  await runtime.tick();
+  assert.equal(other.room(room).phase, "discussion");
+  assert.deepEqual(notified.map((entry) => entry.id), ["A"]);
+});
+
+test("two recipients: a recipient who left during the first notice is skipped", async (t) => {
+  const { other, room, notified, runtime } = await twoRecipientStall(t);
+  let left = false;
+  const base = runtime.host.notify;
+  runtime.host.notify = async (id, text, description, options) => {
+    await base(id, text, description, options);
+    if (!left) {
+      left = true;
+      await Promise.resolve();
+      other.leave("B", room);
+    }
+  };
+  await runtime.tick();
+  assert.equal(other.get("SELECT live AS l FROM member WHERE room_id=? AND name='B'", room).l, 0);
+  assert.deepEqual(notified.map((entry) => entry.id), ["A"]);
+});
+
+test("two recipients: a room closed during the first notice stops the second", async (t) => {
+  const { other, room, notified, runtime } = await twoRecipientStall(t);
+  let closed = false;
+  const base = runtime.host.notify;
+  runtime.host.notify = async (id, text, description, options) => {
+    await base(id, text, description, options);
+    if (!closed) {
+      closed = true;
+      await Promise.resolve();
+      other.archive("A", room);
+    }
+  };
+  await runtime.tick();
+  assert.equal(other.room(room).phase, "closed");
+  assert.deepEqual(notified.map((entry) => entry.id), ["A"]);
+});
