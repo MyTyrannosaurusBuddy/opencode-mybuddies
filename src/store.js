@@ -842,9 +842,13 @@ class Bus {
       // explicit after below the read position re-reads pages it already saw.
       const floor = this.readFloor(room, member, yours);
       let offered = base;
+      // Everything this member has actually received: its confirmed position,
+      // plus whatever a valid wake receipt delivered in the notice itself.
+      let received = base;
       if (receipt !== undefined) {
         requireBus(yours && turn === room.turn, "Use a wake receipt with its current speaking turn.");
         offered = this.offeredThrough(room, receipt);
+        received = Math.max(base, offered);
       }
       const progress = yours ? room.read_through : null;
       const continuation = Math.max(progress ?? base, offered);
@@ -864,8 +868,11 @@ class Bus {
       // Reading moves the member's read position, so the next delta and the
       // next wake offer start where this page ended instead of replaying it.
       // Without this a member that only posts off-turn re-read everything
-      // since its last on-turn speech, forever.
-      if (through > member.read_floor) {
+      // since its last on-turn speech, forever. The move is confined to
+      // content the member has actually received: a jump past that position
+      // would hide entries it never saw, and an empty inline offer could then
+      // converge the room on speech this member never read.
+      if (from <= received && through > member.read_floor) {
         this.run("UPDATE member SET read_floor=? WHERE room_id=? AND position=?",
           through, room.id, member.position);
       }
@@ -1036,6 +1043,14 @@ class Bus {
         this.requireCurrentRead(room, receipt);
         this.run("UPDATE member SET ignored_revision=? WHERE room_id=? AND position=?",
           room.high_water, room.id, member.position);
+        // A valid receipt acknowledges everything the wake delivered up to the
+        // current revision, so the read position moves with it: the next delta
+        // must not replay messages this member already answered. Delivery alone
+        // never moves it — only a commit that passed the read check does.
+        if (room.high_water > member.read_floor) {
+          this.run("UPDATE member SET read_floor=? WHERE room_id=? AND position=?",
+            room.high_water, room.id, member.position);
+        }
       }
       const seq = this.finishWithoutSpeech(room, member, outcome);
       this.recordCommit(room, session, turn, digest, seq);

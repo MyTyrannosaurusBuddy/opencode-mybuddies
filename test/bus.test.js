@@ -6209,3 +6209,85 @@ test("an off-turn post whose own predecessor is unanswered carries a warning", a
   const third = bus.say("A", { room, text: "A的第三帖" });
   assert.equal(third.note, undefined);
 });
+
+test("a forward read while paused cannot hide unread speech", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  // A reads and speaks; B has never read.
+  assert.equal(speak(bus, "A", "important").holder, "B");
+  bus.control("A", { room, action: "pause" });
+  // B jumps forward with an audit cursor: it may look, but it never received
+  // the skipped prefix, so its read position must not move.
+  assert.deepEqual(bus.read("B", { room, after: 2 }).entries, []);
+  assert.equal(bus.membership("B").read_floor, 0);
+  bus.control("A", { room, action: "resume" });
+  fx.close(bus);
+  const reopened = await fx.open();
+  const offer = reopened.wakeOffer(reopened.room(room), reopened.membership("B"));
+  assert.ok(offer, "the offer must exist");
+  assert.ok(offer.entries.some((entry) => entry.text === "important"), JSON.stringify(offer.entries));
+});
+
+test("a forward read returning a suffix keeps the skipped prefix in the next delta", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  assert.equal(speak(bus, "A", "first").holder, "B");
+  assert.equal(speak(bus, "B", "second").holder, "C");
+  assert.equal(speak(bus, "C", "third").holder, "A");
+  assert.equal(speak(bus, "A", "fourth").holder, "B");
+  bus.control("A", { room, action: "pause" });
+  // B skips "third" and reads only the newest entry: a non-acknowledging
+  // preview, so its read position stays where it was.
+  const before = bus.membership("B").read_floor;
+  const peek = bus.read("B", { room, after: 4 });
+  assert.deepEqual(peek.entries.map((entry) => entry.text), ["fourth"]);
+  assert.equal(bus.membership("B").read_floor, before);
+  bus.control("A", { room, action: "resume" });
+  fx.close(bus);
+  const reopened = await fx.open();
+  const offer = reopened.wakeOffer(reopened.room(room), reopened.membership("B"));
+  assert.deepEqual(offer.entries.map((entry) => entry.text), ["third", "fourth"]);
+});
+
+test("an ignore_me that acknowledges an inline offer advances the read position", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  assert.equal(speak(bus, "A", "important").holder, "B");
+  // B is woken with an inline delta and answers it with the receipt, without
+  // ever calling read.
+  const claim = bus.dispatch(room, 2, "idle", { includeDelta: true });
+  assert.ok(claim?.offer, JSON.stringify(claim));
+  assert.deepEqual(claim.offer.entries.map((entry) => entry.text), ["Opening topic", "important"]);
+  assert.equal(bus.membership("B").read_floor, 0);
+  bus.pass("B", { room, turn: 2, receipt: claim.offer.receipt, outcome: "ignore_me" });
+  assert.equal(bus.membership("B").read_floor, 2);
+  assert.equal(bus.membership("B").cursor, 0);
+  // Reopen: the position survives, so the next delta excludes what B answered.
+  fx.close(bus);
+  const reopened = await fx.open();
+  assert.equal(reopened.membership("B").read_floor, 2);
+  assert.equal(speak(reopened, "C", "next").holder, "A");
+  assert.equal(speak(reopened, "A", "later").holder, "B");
+  const offer = reopened.wakeOffer(reopened.room(room), reopened.membership("B"));
+  assert.deepEqual(offer.entries.map((entry) => entry.text), ["next", "later"]);
+  // An explicit cursor still replays what B already answered.
+  const replay = reopened.read("B", { room, turn: reopened.room(room).turn, after: 0 });
+  assert.ok(replay.entries.some((entry) => entry.text === "important"), JSON.stringify(replay.entries));
+});
+
+test("a stale receipt or an unconfirmed pass never advances the read position", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  assert.equal(speak(bus, "A", "important").holder, "B");
+  const claim = bus.dispatch(room, 2, "idle", { includeDelta: true });
+  // A bogus receipt cannot acknowledge anything.
+  assert.throws(() => bus.pass("B", { room, turn: 2, receipt: "not-a-receipt", outcome: "ignore_me" }), /receipt/);
+  assert.equal(bus.membership("B").read_floor, 0);
+  // A busy pass does not confirm a read either.
+  bus.pass("B", { room, turn: 2, outcome: "busy" });
+  assert.equal(bus.membership("B").read_floor, 0);
+});
