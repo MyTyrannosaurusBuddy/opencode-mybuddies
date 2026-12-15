@@ -71,12 +71,12 @@ export const tools = {
     },
   },
   mybuddies_status: {
-    description: "Get your MyBuddies room's phase, speaker, turn number, deadline and roster.",
+    description: "Get your MyBuddies room's phase, speaker, turn number, deadline and roster. Each member's lastSpeech is its real last contribution, which can be ahead of its read position.",
     input: schema({ room }),
     execute: ({ bus }, args, session) => bus.status(session, args.room),
   },
   mybuddies_read: {
-    description: "Read shared discussion entries since your last speech. If more is true, call again using nextAfter. Reading never changes your last speech cursor.",
+    description: "Read shared discussion entries since your read position. If more is true, call again using nextAfter. Reading never advances your read position. Seated members only while the room is open.",
     input: schema({ room, turn, after, receipt }),
     execute: ({ bus, host }, args, session) => bus.read(session, args, { busySince: host.runningSince?.(session) }),
   },
@@ -99,7 +99,7 @@ export const tools = {
     execute: ({ bus }, args, session) => bus.availability(session, args),
   },
   mybuddies_log: {
-    description: "Read the audit trail including passes and timeouts. Use nextAfter to fetch the next page. While the room is actively rotating, only the token holder may read it; the operator CLI always keeps full access.",
+    description: "Read the audit trail including passes and timeouts. Use nextAfter to fetch the next page. While the room is actively rotating, only the token holder may read it; seated members only while the room is open; the operator CLI always keeps full access.",
     input: schema({ room, after }),
     execute: ({ bus }, args, session) => {
       // Membership, phase, holder and steer-window checks run together with
@@ -138,7 +138,7 @@ export const tools = {
     },
   },
   mybuddies_leave: {
-    description: "Leave this room and free your seat for a new discussion. The opening session leaving hands the room to the next member; the last member leaving closes it.",
+    description: "Leave this room and free your seat for a new discussion. The opening session leaving hands the room to the next member; the last member leaving closes it. After leaving you no longer see the open room's later entries; once it is closed you can still read its archive.",
     input: schema({ room }),
     execute: async (runtime, args, session) => {
       const member = runtime.bus.membership(session, args.room);
