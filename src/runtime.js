@@ -76,7 +76,7 @@ export const tools = {
     execute: ({ bus }, args, session) => bus.status(session, args.room),
   },
   mybuddies_read: {
-    description: "Read shared discussion entries since your read position. If more is true, call again using nextAfter. Reading never advances your read position. Seated members only while the room is open.",
+    description: "Read shared discussion entries since your read position. If more is true, call again using nextAfter. Reading advances your read position; entries you already read come back only when you pass an explicit after. Seated members only while the room is open.",
     input: schema({ room, turn, after, receipt }),
     execute: ({ bus, host }, args, session) => bus.read(session, args, { busySince: host.runningSince?.(session) }),
   },

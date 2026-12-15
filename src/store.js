@@ -8,7 +8,7 @@ export const limits = { members: 8, topic: 4000, speech: 6000, page: 3 };
 // users or models choosing a budget. This just stops an endless loop burning
 // tokens if nobody ever converges.
 export const maxRoundsFuse = 1000;
-export const schemaVersion = 30;
+export const schemaVersion = 31;
 const inspectedKinds = "'topic','speech'";
 const wakeLeaseMs = 8_000;
 const speakerGraceMs = 1_200;
@@ -42,6 +42,10 @@ const parkedRecheckMs = 5_000;
 const startLeaseMs = 15_000;
 const startAttemptLimit = 5;
 const blockedOutcomes = new Set(["busy", "ignore_me", "already_ignored", "pass", "timeout", "unavailable", "operator_skip"]);
+// A refused read used to leave a model blind: it re-posted what it had already
+// sent, because it could not see whether the peer had answered. Every refusal
+// says where the unread entries will arrive and not to repeat itself.
+const unreadHint = "Your next wake carries everything you have not read — do not re-post what you already sent; wait for your turn.";
 
 function activePhase(phase) {
   return phase === "discussion";
@@ -164,7 +168,7 @@ class Bus {
           probe_seq_at INTEGER NOT NULL DEFAULT 0,
           wake_streak INTEGER NOT NULL DEFAULT 0, wake_streak_revision INTEGER NOT NULL DEFAULT 0,
           wake_charged_turn INTEGER NOT NULL DEFAULT 0,
-          steer_turn INTEGER NOT NULL DEFAULT 0,
+          steer_turn INTEGER NOT NULL DEFAULT 0, read_floor INTEGER NOT NULL DEFAULT 0,
           PRIMARY KEY (room_id, position), UNIQUE (room_id, session_id), UNIQUE (room_id, name)
         );
         CREATE UNIQUE INDEX member_active_session ON member(session_id) WHERE live = 1;
@@ -396,6 +400,18 @@ class Bus {
             AND steer_since > 0`, room.turn, room.id, room.position);
         }
         this.db.exec("PRAGMA user_version=30");
+      }
+      if (schema < 31) {
+        // A member's read position, separate from its speech cursor: reading
+        // advances it, so a member that only posts off-turn (or reads without
+        // committing) stops replaying everything since its last on-turn
+        // speech. The cursor keeps its meaning and replays of already-read
+        // pages stay possible.
+        const memberCols = this.all("PRAGMA table_info(member)").map((column) => column.name);
+        if (!memberCols.includes("read_floor")) {
+          this.db.exec("ALTER TABLE member ADD COLUMN read_floor INTEGER NOT NULL DEFAULT 0");
+        }
+        this.db.exec("PRAGMA user_version=31");
       }
   }
 
@@ -748,8 +764,16 @@ class Bus {
 
   readBase(room, member) {
     // Never restart before the current cycle: a member who stayed silent in an
-    // earlier cycle must not have that whole history replayed as unread.
-    return Math.max(member.cursor, room.cycle_start - 1);
+    // earlier cycle must not have that whole history replayed as unread. The
+    // member's read position is the floor, so entries it already read are not
+    // offered again; its own speech still moves the cursor.
+    return Math.max(member.read_floor, member.cursor, room.cycle_start - 1);
+  }
+
+  // The lowest cursor a replay may use: the member's own speech boundary, so a
+  // page it already read can still be fetched again with an explicit after.
+  readFloor(room, member, yours) {
+    return yours ? Math.max(member.cursor, room.cycle_start - 1) : member.cursor;
   }
 
   wakeOffer(room, member) {
@@ -786,19 +810,22 @@ class Bus {
         "You left this room; its open discussion is only visible to seated members. Start your own room, or ask a seated peer to relay.");
       const active = activePhase(room.phase);
       const yours = active && room.position === member.position;
-      if (turn !== undefined) requireBus(yours && turn === room.turn, "That turn has ended or belongs to another participant.");
+      if (turn !== undefined) {
+        requireBus(yours && turn === room.turn,
+          `That turn has ended or belongs to another participant. ${unreadHint}`);
+      }
       // The token decides who reads the discussion: an active room only serves
       // its holder, so a member can never read ahead of its own turn. Waits,
       // pauses and sleeping rooms stay open to any seated member.
       if (turn === undefined && receipt === undefined && active && !yours) {
-        requireBus(false, "You do not hold the speaking token. Wait for your turn; the full delta is delivered with your wake.");
+        requireBus(false, `You do not hold the speaking token. Wait for your turn; the full delta is delivered with your wake. ${unreadHint}`);
       }
       // The steer window guards the read itself, whatever parameters it comes
       // with: once the window closes the turn has moved on. The bound is
       // inclusive, exactly like dispatch, logging and committing.
       if (yours && room.steer_until > 0 && this.now() >= room.steer_until) {
         requireBus(false,
-          "The token has moved on: this round was skipped while you were busy. Wait for your next turn.");
+          `The token has moved on: this round was skipped while you were busy. ${unreadHint}`);
       }
       // A successful read of the current token makes the reading execution the
       // round's execution: continuing a read round in a newer execution moves
@@ -810,7 +837,10 @@ class Bus {
         this.run("UPDATE member SET round_since=? WHERE room_id=? AND position=?",
           options.busySince, room.id, member.position);
       }
-      const base = yours ? this.readBase(room, member) : member.cursor;
+      const base = yours ? this.readBase(room, member) : Math.max(member.read_floor, member.cursor);
+      // A replay may still start from the member's own speech boundary: an
+      // explicit after below the read position re-reads pages it already saw.
+      const floor = this.readFloor(room, member, yours);
       let offered = base;
       if (receipt !== undefined) {
         requireBus(yours && turn === room.turn, "Use a wake receipt with its current speaking turn.");
@@ -822,14 +852,22 @@ class Bus {
         requireBus(after <= continuation, `Use after=${continuation} to continue this turn's reading.`);
       }
       const from = after ?? offered;
-      const ceiling = Math.max(base, room.high_water);
-      requireBus(from >= base && from <= ceiling, "The requested cursor is outside the discussion.");
+      const ceiling = Math.max(floor, room.high_water);
+      requireBus(from >= floor && from <= ceiling, "The requested cursor is outside the discussion.");
       const rows = this.discussionAfter(room.id, from, limits.page + 1);
       const more = rows.length > limits.page;
       const entries = rows.slice(0, limits.page);
       const through = more ? entries.at(-1).seq : ceiling;
       if (yours && from <= continuation && through > (progress ?? -1)) {
         this.run("UPDATE room SET read_through=? WHERE id=?", through, room.id);
+      }
+      // Reading moves the member's read position, so the next delta and the
+      // next wake offer start where this page ended instead of replaying it.
+      // Without this a member that only posts off-turn re-read everything
+      // since its last on-turn speech, forever.
+      if (through > member.read_floor) {
+        this.run("UPDATE member SET read_floor=? WHERE room_id=? AND position=?",
+          through, room.id, member.position);
       }
       // Reading within the window locks the token for this holder and proves it
       // can respond mid-work: clear this member's memory only.
@@ -920,7 +958,14 @@ class Bus {
       }
       this.releaseWait(room);
     }
-    return this.inspect(room.id, session);
+    // A reworded repeat is not a replay, so it lands twice. When the speaker's
+    // own previous post is still the newest content, the peer has not answered
+    // it yet: say so, because a model that could not read the answer assumed
+    // it was lost and re-sent the same verdict.
+    const note = latest && latest.author === member.name
+      ? `Your previous post (seq ${latest.seq}) is still the newest entry — the peer has not answered it yet. Do not re-post the same content; wait for its reply, or add only genuinely new material.`
+      : undefined;
+    return note === undefined ? this.inspect(room.id, session) : { ...this.inspect(room.id, session), note };
   }
 
   requireCurrentRead(room, receipt) {

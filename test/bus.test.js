@@ -119,12 +119,15 @@ test("pass and busy preserve the read cursor and cannot produce all_ignored", as
   bus.availability("B", { room, busySeconds: 20 });
   assert.equal(bus.status("A").turn, 3);
   assert.equal(bus.status("A").phase, "waiting");
-  // A never spoke on its turn, so its read cursor stays at 0 while its real
+  // A never spoke on its turn, so its speech cursor stays at 0 while its real
   // last contribution is the opening topic it authored.
   assert.equal(bus.membership("A").cursor, 0);
   assert.equal(bus.status("A").members[0].lastSpeech, 1);
   assert.equal(bus.control("A", { room, action: "resume" }).phase, "discussion");
-  assert.equal(readAll(bus, "A")[0].seq, 1);
+  // Its read position already covers the discussion, so nothing is replayed.
+  assert.deepEqual(readAll(bus, "A"), []);
+  // An explicit cursor still replays the page it already read.
+  assert.equal(bus.read("A", { room, after: 0 }).entries[0].seq, 1);
   bus.pass("A", { room, turn: 4, outcome: "pass" });
   assert.deepEqual(bus.history(room).map((e) => e.kind), ["topic", "ignore_me", "busy", "waiting", "resumed", "pass"]);
 });
@@ -4724,7 +4727,7 @@ test("a v16 database upgrades to v20 and keeps its data", async (t) => {
     legacy.close();
   }
   const migrated = await fx.open();
-  assert.equal(migrated.get("PRAGMA user_version").user_version, 30);
+  assert.equal(migrated.get("PRAGMA user_version").user_version, 31);
   const columns = migrated.all("PRAGMA table_info(member)").map((column) => column.name);
   for (const column of ["round_since", "steer_attempt", "last_execution", "interrupted_execution"]) {
     assert.ok(columns.includes(column), column);
@@ -5183,7 +5186,7 @@ test("upgrading from v22 continues the probe sequence above the old watermark", 
   // The upgrade must rebuild a counter above the old watermark and keep the
   // absence timer: the first probe after upgrading advances the room.
   const upgraded = await fx.open();
-  assert.equal(upgraded.get("PRAGMA user_version").user_version, 30);
+  assert.equal(upgraded.get("PRAGMA user_version").user_version, 31);
   assert.ok(upgraded.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u > 0);
   const seq = upgraded.claimProbeSeq();
   assert.ok(seq > watermark, `${seq} vs ${watermark}`);
@@ -5282,7 +5285,7 @@ test("the migration boundary fences a delayed legacy probe write", async (t) => 
   bus.close();
   // Reopen to migrate, as the newer build of an overlapping instance would.
   const upgraded = await fx.open();
-  assert.equal(upgraded.get("PRAGMA user_version").user_version, 30);
+  assert.equal(upgraded.get("PRAGMA user_version").user_version, 31);
   const turn = upgraded.room(room).turn;
   const timer = () => upgraded.get("SELECT unavailable_since AS u FROM member WHERE room_id=? AND name='B'", room).u;
   assert.ok(timer() > 0);
@@ -5317,7 +5320,7 @@ test("a v22 probe cannot resume the wait or restart the absence after the upgrad
   bus.db.exec("PRAGMA user_version=22");
   bus.close();
   const upgraded = await fx.open();
-  assert.equal(upgraded.get("PRAGMA user_version").user_version, 30);
+  assert.equal(upgraded.get("PRAGMA user_version").user_version, 31);
   // The migration zeroed the legacy watermark: a v22 millisecond timestamp
   // always passes its own check, so its guarded write is attempted — and
   // aborted before the scheduler can reach recheckParked or
@@ -5354,7 +5357,7 @@ test("an already-migrated v26 database resets the legacy watermark on upgrade", 
   bus.db.exec("PRAGMA user_version=26");
   bus.close();
   const upgraded = await fx.open();
-  assert.equal(upgraded.get("PRAGMA user_version").user_version, 30);
+  assert.equal(upgraded.get("PRAGMA user_version").user_version, 31);
   assert.equal(upgraded.get("SELECT probe_at AS p FROM member WHERE room_id=? AND name='B'", room).p, 0);
   assert.ok(upgraded.get("SELECT seq FROM probe_seq").seq >= 999);
   assert.throws(() => upgraded.run(
@@ -5717,7 +5720,7 @@ test("upgrading during an open steer window keeps the holder bound to its turn",
   bus.db.exec("PRAGMA user_version=28");
   bus.close();
   const upgraded = await fx.open();
-  assert.equal(upgraded.get("PRAGMA user_version").user_version, 30);
+  assert.equal(upgraded.get("PRAGMA user_version").user_version, 31);
   // The active window on the current holder got its turn binding back.
   assert.equal(upgraded.get("SELECT steer_turn AS t FROM member WHERE room_id=? AND name='B'", room).t, 2);
   // The same busy execution still holds turn 2 and can read.
@@ -6130,4 +6133,79 @@ test("two recipients: a room closed during the first notice stops the second", a
   await runtime.tick();
   assert.equal(other.room(room).phase, "closed");
   assert.deepEqual(notified.map((entry) => entry.id), ["A"]);
+});
+
+
+test("reading advances a member's read position without moving its speech cursor", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  assert.equal(speak(bus, "B", "Point B").holder, "C");
+  assert.equal(speak(bus, "C", "Point C").holder, "A");
+  // A reads its delta as the holder: the read position moves, the speech
+  // cursor does not.
+  assert.deepEqual(readAll(bus, "A").map((entry) => entry.text), ["Point B", "Point C"]);
+  assert.equal(bus.membership("A").cursor, 2);
+  assert.equal(bus.membership("A").read_floor, 4);
+  // Nothing new the second time. Without the read position this replayed the
+  // whole discussion since A's last on-turn speech — forever, for a member
+  // that only posts off-turn from then on.
+  assert.deepEqual(readAll(bus, "A"), []);
+  // An explicit cursor still replays the pages it already read.
+  assert.equal(bus.read("A", { room, after: 2 }).entries[0].text, "Point B");
+});
+
+
+test("the wake offer starts at the read position, so a caught-up member gets a small delta", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  assert.equal(speak(bus, "B", "Point B").holder, "C");
+  assert.equal(speak(bus, "C", "Point C").holder, "A");
+  readAll(bus, "A");
+  // A hands the turn on without speaking: its speech cursor stays behind.
+  const { turn } = bus.status("A");
+  bus.pass("A", { room, turn, outcome: "pass" });
+  assert.equal(speak(bus, "B", "Point B2").holder, "C");
+  assert.equal(speak(bus, "C", "Point C2").holder, "A");
+  // The offer carries only what A has not read, not everything since its last
+  // on-turn speech.
+  const offer = bus.wakeOffer(bus.room(room), bus.membership("A"));
+  assert.ok(offer, "a caught-up member must still get an inline delta");
+  assert.deepEqual(offer.entries.map((entry) => entry.text), ["Point B2", "Point C2"]);
+});
+
+test("a refused read says where the unread entries arrive and not to re-post", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  // C is not the holder in an active room.
+  assert.throws(() => bus.read("C", { room }), /Your next wake carries everything you have not read/);
+  assert.throws(() => bus.read("C", { room }), /do not re-post what you already sent/);
+  // The turn ends while B was busy: the read on that turn is refused with the
+  // same hint, instead of leaving the model blind.
+  bus.dispatch(room, 2, "busy");
+  assert.throws(() => bus.read("B", { room, turn: 2 }), /do not re-post what you already sent/);
+});
+
+test("an off-turn post whose own predecessor is unanswered carries a warning", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  // A's own speech is still the newest content: the off-turn post lands, and
+  // the response says the peer has not answered it yet.
+  const first = bus.say("A", { room, text: "A的插播" });
+  assert.match(first.note, /still the newest entry/);
+  assert.match(first.note, /Do not re-post the same content/);
+  // A reworded repeat is not a replay, so it lands too — with the same warning.
+  const second = bus.say("A", { room, text: "A的插播（重写）" });
+  assert.match(second.note, /still the newest entry/);
+  // Once a peer has spoken, the warning disappears.
+  assert.equal(speak(bus, "B", "Point B").holder, "C");
+  const third = bus.say("A", { room, text: "A的第三帖" });
+  assert.equal(third.note, undefined);
 });
