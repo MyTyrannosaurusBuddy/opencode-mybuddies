@@ -204,6 +204,56 @@ def retry(check, seconds):
     raise AssertionError(f"Timed out waiting for {check.__name__}")
 
 
+def stop_server(server):
+    """Terminate and reap a server; kill and wait again when it refuses to exit."""
+    if server.poll() is not None:
+        return
+    server.terminate()
+    try:
+        server.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        server.kill()
+        server.wait()
+
+
+def stop_all(servers):
+    """Reap every spawned server. A cleanup failure must never mask a test failure."""
+    for server in servers:
+        try:
+            stop_server(server)
+        except Exception as error:
+            print(f"--- cleanup of pid {getattr(server, 'pid', '?')} failed: {error} ---")
+
+
+def boot_until_ready(spawn, ready, timeout, report, spawned, sleep=time.sleep):
+    """Spawn a server and wait for the plugin; reboot once on a failed check.
+
+    A fresh runner occasionally boots a server that never answers HTTP (the log
+    shows the listening banner but connections time out), and a loaded runner
+    can be slow to load the plugin; the second boot reliably serves. Every
+    spawned process is appended to `spawned` the moment it exists, so the
+    caller's teardown reaps all of them — including a replacement whose own
+    readiness check failed. The readiness exception propagates unchanged.
+    """
+    def attempt():
+        process = spawn()
+        spawned.append(process)
+        retry(ready, timeout)
+        return process
+
+    try:
+        return attempt()
+    except AssertionError:
+        # Free the port before the replacement boots.
+        stop_server(spawned[-1])
+        sleep(2)
+        try:
+            return attempt()
+        except BaseException:
+            report()
+            raise
+
+
 def exercise(binary, version, scenario, directory, model_port):
     busy_case = scenario == "busy"
     recovery_case = scenario == "recover"
@@ -281,9 +331,11 @@ def exercise(binary, version, scenario, directory, model_port):
 
     def plugin_diagnostics():
         # What the plugin endpoint actually answers while the server boots:
-        # distinguishes an empty registry from a directory/path rejection.
+        # distinguishes an empty registry from a directory/path rejection. It
+        # must query the same endpoint plugin_ready uses for this version.
+        path = "/api/command" if version == 2 else "/experimental/tool/ids"
         try:
-            with urlopen(Request(f"http://127.0.0.1:{port}/experimental/tool/ids", headers=headers), timeout=8) as response:
+            with urlopen(Request(f"http://127.0.0.1:{port}{path}", headers=headers), timeout=8) as response:
                 return f"status {response.status} body {response.read()[:400]!r}"
         except HTTPError as error:
             return f"HTTP {error.code} body {error.read()[:400]!r}"
@@ -455,13 +507,17 @@ def exercise(binary, version, scenario, directory, model_port):
         Model.allow_reply.set()
 
     log_path = directory / "opencode.log"
+    spawned = []
     with log_path.open("w", encoding="utf-8") as log:
         def boot(hold_creation=False):
             settings = {**env, "MYBUDDIES_TEST_CREATION_FAULT": "1" if hold_creation else "0"}
-            return subprocess.Popen(
+            process = subprocess.Popen(
                 [str(binary), "serve", "--hostname", "127.0.0.1", "--port", str(port)],
                 cwd=project, env=settings, stdout=log, stderr=log,
             )
+            # Owned from the moment it exists, so no path can leak a server.
+            spawned.append(process)
+            return process
 
         def report_boot_failure():
             if log_path.exists():
@@ -471,33 +527,10 @@ def exercise(binary, version, scenario, directory, model_port):
             print(f"--- project: {project} ---")
             print(f"--- TEMP={os.environ.get('TEMP')!r} TMP={os.environ.get('TMP')!r} ---")
 
-        def await_plugin(process):
-            # A fresh runner occasionally boots a server that never answers HTTP
-            # (the log shows the listening banner but connections time out), and
-            # a loaded runner can be slow to load the plugin. Restart it once:
-            # the second boot reliably serves, and the room is still empty.
-            timeout = 140 if version == 1 else 60
-            try:
-                retry(plugin_ready, timeout)
-                return process
-            except AssertionError:
-                process.terminate()
-                try:
-                    process.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                time.sleep(2)
-                process = boot(start_recovery_case)
-                try:
-                    retry(plugin_ready, timeout)
-                except AssertionError:
-                    report_boot_failure()
-                    raise
-                return process
-
-        process = boot(start_recovery_case)
         try:
-            process = await_plugin(process)
+            process = boot_until_ready(
+                lambda: boot(start_recovery_case), plugin_ready,
+                140 if version == 1 else 60, report_boot_failure, spawned)
             if version == 1:
                 owner = api("/session", {"title": "Opener"})["id"]
                 api(f"/session/{owner}/prompt_async", {
@@ -681,12 +714,7 @@ def exercise(binary, version, scenario, directory, model_port):
             Model.allow_reply.set()
             Model.release_worker.set()
             Model.release_owner.set()
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+            stop_all(spawned)
 
 
 if __name__ == "__main__":
