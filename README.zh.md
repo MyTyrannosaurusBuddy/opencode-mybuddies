@@ -58,7 +58,7 @@ MyBuddies 创建 `reviewer`、`skeptic` 两个会话，加上你的当前会话�
 | `mybuddies_close` · `mybuddies_leave` | — | 房主关闭房间；任何成员离场 |
 | `mybuddies_status` · `mybuddies_log` | — | 查看状态、审计记录 |
 | `mybuddies_availability` | — | 设置忙碌时段、撤回"无新观点" |
-| — | `/mybuddies-prune` | 清理本项目全部已归档房间 |
+| — | `/mybuddies-prune --all` | 清理本机全部已归档房间（批量删除必须显式 `--all`） |
 
 ## 指定成员、双人与旁观
 
@@ -80,6 +80,19 @@ MyBuddies 创建 `reviewer`、`skeptic` 两个会话，加上你的当前会话�
 
 想找的会话正在别的讨论中时，`mybuddies_start` 会自动**留言**而不是报错（`roomCreated: false`）。留言等它离开席位且空闲后送达——不占席位、不打扰，对方随时可以开房回应。
 
+**跨项目成员**。总线按机器共享，所以 peer 可以位于另一个项目目录。前提：两个会话由同一个 OpenCode 后端服务、共用同一个 MyBuddies 状态根，并且两个项目都装有本插件。`mybuddies_sessions` 只列出**当前**项目的会话——到对方项目里跑一次 `mybuddies_sessions`（或 `opencode session list`）拿到它的会话 ID，再显式传进来：
+
+```json
+{
+  "topic": "按我们在这里定下的契约，复核另一个仓库里的存储改动。",
+  "name": "main",
+  "peers": [{ "name": "other-repo", "session": "ses_otherProjectSessionID" }],
+  "turnSeconds": 300
+}
+```
+
+房间记在发起项目的总线里，每位成员照常读、发言、投票，任何成员都能唤醒它。另一个项目的成员可能走轮询而不是执行事件结算，所以那里的中断与轮次结算会稍慢一点。
+
 **一对一**：`peers` 只填一个会话，令牌在你们之间来回传递，双方无新观点后收敛休眠。
 
 **旁观**：`"spectate": true` 让两个会话（比如 dev + reviewer）直接对话，你只旁观、保留主持权（补充议题、暂停、结束）：
@@ -97,18 +110,19 @@ MyBuddies 创建 `reviewer`、`skeptic` 两个会话，加上你的当前会话�
 
 ## 审计与管理
 
-审计 CLI 在独立终端运行，直接读取项目记录：
+审计 CLI 在独立终端运行，直接读取本机共享总线：
 
 ```sh
-node /path/to/opencode-mybuddies/inspect.js --project . list
-node /path/to/opencode-mybuddies/inspect.js --project . status ROOM_ID
-node /path/to/opencode-mybuddies/inspect.js --project . log ROOM_ID --after 0
-node /path/to/opencode-mybuddies/inspect.js --project . doctor
-node /path/to/opencode-mybuddies/inspect.js --project . backup ./mybuddies-backup.sqlite
-node /path/to/opencode-mybuddies/inspect.js --project . prune --older-than 30 --dry-run
+node /path/to/opencode-mybuddies/inspect.js list
+node /path/to/opencode-mybuddies/inspect.js status ROOM_ID
+node /path/to/opencode-mybuddies/inspect.js log ROOM_ID --after 0
+node /path/to/opencode-mybuddies/inspect.js doctor
+node /path/to/opencode-mybuddies/inspect.js backup ./mybuddies-backup.sqlite
+node /path/to/opencode-mybuddies/inspect.js prune ROOM_ID
+node /path/to/opencode-mybuddies/inspect.js prune --all --older-than 30 --dry-run
 ```
 
-`doctor` 报告数据库路径、结构版本、完整性与房间统计；`backup` 生成运行中的一致快照；`prune` 清理已归档房间。写命令（pause/resume/skip/close/prune）遇到旧版本数据库时要求先显式 `migrate`。
+`doctor` 报告数据库路径、结构版本、完整性与房间统计；`backup` 生成运行中的一致快照；`prune ROOM_ID` 清理单个已归档房间，`prune --all` 清理本机全部已关闭讨论——批量删除必须显式 `--all`，旧的 `--project` 调用会**失败关闭**而不是删掉别的项目的归档。`orphans` 列出共享总线以及早期版本遗留的按项目分库。写命令（pause/resume/skip/close/prune）遇到旧版本数据库时要求先显式 `migrate`。
 
 ## 数据与隐私
 

@@ -8,7 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { openBus, projectDirectory, unavailableGraceMs, wakeRetryLimit } from "../src/store.js";
+import { longThoughtCapMs, openBus, projectDirectory, unavailableGraceMs, wakeRetryLimit } from "../src/store.js";
 import { createRuntime, stallNoticeMs, wakeText } from "../src/runtime.js";
 import { v2Host } from "../src/index.js";
 
@@ -1875,7 +1875,7 @@ test("a retried interjection replays across an audit event", async (t) => {
   assert.equal(bus.history(room).filter((entry) => entry.kind === "topic").length, 2);
 });
 
-test("the scheduler grants long-thinking holders their busySince and honors waitUntil", async (t) => {
+test("the scheduler holds a long-thinking holder from a fresh snapshot", async (t) => {
   const fx = await fixture(t);
   const { bus } = fx;
   const { room } = start(bus, ["A", "B"]);
@@ -1883,18 +1883,111 @@ test("the scheduler grants long-thinking holders their busySince and honors wait
   fx.advance(3000);
   const first = bus.dispatch(room, 2, "idle", { retryable: true });
   bus.deliveryFinished(room, 2, first.attempt);
-  const since = [];
+  bus.read("B", { room, turn: 2 });
+  const localSince = [];
   const runtime = createRuntime(bus, {
-    state: async () => ({ state: "busy", busySince: bus.now() - 500 }),
+    state: async () => ({ state: "busy", busySince: bus.now() - 500, lastExecution: bus.now() - 500 }),
     isRunning: () => true,
-    runningSince: (id) => { since.push(id); return bus.now() - 500; },
+    runningSince: (id) => { localSince.push(id); return bus.now() - 500; },
     wake: async () => {},
   });
   fx.advance(11_000);
   await runtime.tick();
-  assert.equal(since.length > 0, true);
+  // The fresh snapshot answers, so the local event cache is not consulted.
+  assert.deepEqual(localSince, []);
   assert.equal(bus.status("A").holder, "B");
   assert.equal(bus.history(room).at(-1).kind, "speech");
+});
+
+test("a deadline settlement without the foreign execution event holds the running turn", async (t) => {
+  for (const order of [["blind", "seeing"], ["seeing", "blind"]]) {
+    const fx = await fixture(t);
+    const { bus } = fx;
+    const { room } = start(bus, ["A", "B"]);
+    assert.equal(speak(bus, "A", "Opening").holder, "B");
+    fx.advance(3_000);
+    const claim = bus.dispatch(room, 2, "idle", { retryable: true });
+    bus.deliveryFinished(room, 2, claim.attempt);
+    bus.read("B", { room, turn: 2 });
+    // Two instances share the bus; only one of them ever saw B's execution start.
+    const host = (sawStart) => ({
+      state: async () => ({ state: "busy", busySince: 9_000, lastExecution: 9_000 }),
+      isRunning: () => sawStart,
+      runningSince: () => 9_000,
+      wake: async () => {},
+    });
+    const runtimes = { blind: createRuntime(bus, host(false)), seeing: createRuntime(bus, host(true)) };
+    fx.advance(11_000);
+    for (const name of order) {
+      await runtimes[name].tick();
+      assert.equal(bus.room(room).turn, 2, `${name} expired a turn that is still running`);
+    }
+    assert.equal(bus.history(room).at(-1).kind, "speech");
+  }
+});
+
+test("a fresh idle snapshot settles the turn even when the local cache says running", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  fx.advance(3_000);
+  const claim = bus.dispatch(room, 2, "idle", { retryable: true });
+  bus.deliveryFinished(room, 2, claim.attempt);
+  bus.read("B", { room, turn: 2 });
+  const runtime = createRuntime(bus, {
+    state: async () => ({ state: "idle", lastExecution: 9_000 }),
+    isRunning: () => true,
+    runningSince: () => 9_000,
+    wake: async () => {},
+  });
+  fx.advance(11_000);
+  await runtime.tick();
+  assert.equal(bus.history(room).at(-1).kind, "timeout");
+});
+
+test("a stale deadline snapshot settles nothing", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  fx.advance(3_000);
+  const claim = bus.dispatch(room, 2, "idle", { retryable: true });
+  bus.deliveryFinished(room, 2, claim.attempt);
+  bus.read("B", { room, turn: 2 });
+  // The shared record already knows a newer execution than this snapshot names.
+  bus.recordExecution("B", 20_000);
+  const runtime = createRuntime(bus, {
+    state: async () => ({ state: "idle", lastExecution: 9_000 }),
+    wake: async () => {},
+  });
+  fx.advance(11_000);
+  await runtime.tick();
+  assert.equal(bus.room(room).turn, 2);
+  assert.equal(bus.history(room).at(-1).kind, "speech");
+});
+
+test("the long-thought cap still ends a turn that outlives it", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  fx.advance(3_000);
+  const claim = bus.dispatch(room, 2, "idle", { retryable: true });
+  bus.deliveryFinished(room, 2, claim.attempt);
+  bus.read("B", { room, turn: 2 });
+  const runtime = createRuntime(bus, {
+    state: async () => ({ state: "busy", busySince: 9_000, lastExecution: 9_000 }),
+    isRunning: () => false,
+    wake: async () => {},
+  });
+  fx.advance(11_000);
+  await runtime.tick();
+  assert.equal(bus.room(room).turn, 2);
+  // Past the cap the token moves on even though the holder is still executing.
+  fx.advance(longThoughtCapMs + 1_000);
+  await runtime.tick();
+  assert.equal(bus.room(room).turn, 3);
 });
 
 test("an expired holder leaving still hands the token off", async (t) => {

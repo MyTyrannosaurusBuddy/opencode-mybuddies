@@ -118,14 +118,14 @@ async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
-      project: { type: "string", default: "." }, after: { type: "string", default: "0" },
+      project: { type: "string" }, after: { type: "string", default: "0" },
       turn: { type: "string" }, help: { type: "boolean" }, "older-than": { type: "string" },
-      "dry-run": { type: "boolean" },
+      "dry-run": { type: "boolean" }, all: { type: "boolean" },
     },
   });
   const [command, target] = positionals;
   if (values.help || !command) {
-    console.log("Usage: node inspect.js list | doctor | backup PATH | orphans | migrate | status ROOM | log ROOM [--after SEQ] | pause ROOM | resume ROOM | skip ROOM --turn TURN | close ROOM | prune [ROOM] [--older-than DAYS] [--dry-run]  (the bus is machine-wide; --project is accepted but unused)");
+    console.log("Usage: node inspect.js list | doctor | backup PATH | orphans | migrate | status ROOM | log ROOM [--after SEQ] | pause ROOM | resume ROOM | skip ROOM --turn TURN | close ROOM | prune ROOM | prune --all [--older-than DAYS] [--dry-run]  (the bus is machine-wide: bulk prune needs --all, and --project no longer scopes anything)");
     return;
   }
   const after = Number(values.after);
@@ -138,6 +138,7 @@ async function main() {
         : command === "prune" ? ![1, 2].includes(positionals.length) : positionals.length !== 2)
       || (command === "skip" ? !validTurn : values.turn !== undefined)
       || (values["dry-run"] === true && command !== "prune")
+      || (values.all === true && command !== "prune")
       || (command === "prune" && target !== undefined && values["older-than"] !== undefined)
       || (values["older-than"] !== undefined && command !== "prune")
       || (values.after !== "0" && command !== "log")
@@ -148,6 +149,17 @@ async function main() {
   if (command === "orphans") {
     console.log(JSON.stringify(orphans(), null, 2));
     return;
+  }
+  // Bulk deletion is machine-wide now, so an old project-scoped invocation must
+  // never remove another project's archives: it fails closed, and a bulk prune
+  // needs an explicit --all.
+  if (command === "prune" && target === undefined) {
+    if (values.project !== undefined) {
+      throw new Error("Pruning is machine-wide now: --project no longer scopes it. Use --all to prune every closed discussion, or name a room to prune just that one.");
+    }
+    if (values.all !== true) {
+      throw new Error("Bulk prune needs --all: it removes every closed discussion on this machine. Name a room to prune just that one.");
+    }
   }
   // The bus is machine-wide: one database per state root, whatever project
   // the command was run from.

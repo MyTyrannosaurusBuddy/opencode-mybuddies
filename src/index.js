@@ -259,8 +259,12 @@ async function setup(ctx) {
       });
       editor.add({
         name: "mybuddies-prune",
-        description: "Prune every closed discussion in this project. Usage: /mybuddies-prune",
-        async execute({ sessionID }) {
+        description: "Prune every closed discussion on this machine. Usage: /mybuddies-prune --all",
+        async execute({ sessionID, prompt }) {
+          // The bus is machine-wide: a project-scoped prune would silently
+          // delete other projects' archives, so the bulk form must be explicit.
+          requireBus((prompt.text ?? "").trim() === "--all",
+            "Pruning is machine-wide now: run /mybuddies-prune --all to remove every closed discussion, or close a room and prune it by id from the audit CLI.");
           const result = runtime.bus.pruneClosed();
           // Idempotent notice: the same ID reuses the one existing message, so the
           // transcript never accumulates prune banners.

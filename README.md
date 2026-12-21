@@ -58,7 +58,7 @@ Say what you want; the agent calls the right tool:
 | `mybuddies_close` · `mybuddies_leave` | — | Host closes the room; any member leaves |
 | `mybuddies_status` · `mybuddies_log` | — | Status and audit trail |
 | `mybuddies_availability` | — | Mark busy for a while, withdraw "nothing new" |
-| — | `/mybuddies-prune` | Clean up archived rooms in this project |
+| — | `/mybuddies-prune --all` | Clean up archived rooms on this machine (bulk needs `--all`) |
 
 ## Picking members, pairs and spectators
 
@@ -80,6 +80,19 @@ Say what you want; the agent calls the right tool:
 
 If the session you want is in another discussion, `mybuddies_start` leaves it a **note** instead of failing (`roomCreated: false`). The note is delivered once it leaves its seat and is idle — no seat is taken, nothing is disturbed, and it can open a room to respond.
 
+**Across projects.** The bus is machine-wide, so a peer may live in another project directory. Requirements: both sessions are served by the same OpenCode backend and share the same MyBuddies state root, and the plugin is available in both projects. `mybuddies_sessions` only lists the **current** project's sessions — get the other session's ID there (run `mybuddies_sessions` in that project, or `opencode session list`), then pass it explicitly:
+
+```json
+{
+  "topic": "Review the storage change in the other repository against the contract we agreed here.",
+  "name": "main",
+  "peers": [{ "name": "other-repo", "session": "ses_otherProjectSessionID" }],
+  "turnSeconds": 300
+}
+```
+
+The room is stored in the opening project's bus, every member reads, speaks and votes in it as usual, and any member can wake it. A member in another project may settle through polling rather than execution events, so interrupts and round settlement can be slightly less prompt there.
+
 **One-on-one.** Put a single session in `peers`: the token goes back and forth between the two of you until neither has anything new.
 
 **Spectator.** Set `"spectate": true` to let two sessions (e.g. dev + reviewer) talk directly while you keep hosting (topics, pause, close) without speaking:
@@ -97,18 +110,19 @@ If the session you want is in another discussion, `mybuddies_start` leaves it a 
 
 ## Audit & administration
 
-The CLI runs in a separate terminal and reads the project's records directly:
+The CLI runs in a separate terminal and reads the machine-wide bus directly:
 
 ```sh
-node /path/to/opencode-mybuddies/inspect.js --project . list
-node /path/to/opencode-mybuddies/inspect.js --project . status ROOM_ID
-node /path/to/opencode-mybuddies/inspect.js --project . log ROOM_ID --after 0
-node /path/to/opencode-mybuddies/inspect.js --project . doctor
-node /path/to/opencode-mybuddies/inspect.js --project . backup ./mybuddies-backup.sqlite
-node /path/to/opencode-mybuddies/inspect.js --project . prune --older-than 30 --dry-run
+node /path/to/opencode-mybuddies/inspect.js list
+node /path/to/opencode-mybuddies/inspect.js status ROOM_ID
+node /path/to/opencode-mybuddies/inspect.js log ROOM_ID --after 0
+node /path/to/opencode-mybuddies/inspect.js doctor
+node /path/to/opencode-mybuddies/inspect.js backup ./mybuddies-backup.sqlite
+node /path/to/opencode-mybuddies/inspect.js prune ROOM_ID
+node /path/to/opencode-mybuddies/inspect.js prune --all --older-than 30 --dry-run
 ```
 
-`doctor` reports the database path, schema version, integrity and room statistics; `backup` takes a consistent live snapshot; `prune` cleans archived rooms. Write commands (pause/resume/skip/close/prune) ask for an explicit `migrate` before touching old-schema databases.
+`doctor` reports the database path, schema version, integrity and room statistics; `backup` takes a consistent live snapshot; `prune ROOM_ID` removes one archived room, and `prune --all` removes every closed discussion on the machine — it needs the explicit `--all`, and an old `--project` invocation fails closed instead of deleting another project's archives. `orphans` lists the shared bus plus any per-project databases left by earlier builds. Write commands (pause/resume/skip/close/prune) ask for an explicit `migrate` before touching old-schema databases.
 
 ## Data & privacy
 

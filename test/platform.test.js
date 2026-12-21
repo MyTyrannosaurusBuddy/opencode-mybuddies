@@ -281,3 +281,36 @@ test("backup still works on a pre-1.0 database", async (t) => {
   });
   assert.equal(JSON.parse(stdout).ok, true);
 });
+
+test("a project-scoped prune can no longer delete another project's archives", async (t) => {
+  const directory = await sandbox(t);
+  const state = join(directory, "状态");
+  const options = { env: { ...process.env, MYBUDDIES_STATE_DIR: state } };
+  const bus = await openBus(join(state, "bus.sqlite"));
+  try {
+    const a = bus.start({ members: ["A", "B"].map((name) => ({ session: name, name, agent: null, auto: false })), topic: "项目 A", maxRounds: 1, turnMs: 10000 });
+    bus.archive("A", a.room);
+    const b = bus.start({ members: ["C", "D"].map((name) => ({ session: name, name, agent: null, auto: false })), topic: "项目 B", maxRounds: 1, turnMs: 10000 });
+    bus.archive("C", b.room);
+    // The legacy project-scoped invocation must fail closed, not delete B.
+    await assert.rejects(run(process.execPath, [inspect, "--project", directory, "prune"], options), /machine-wide/);
+    await assert.rejects(run(process.execPath, [inspect, "prune"], options), /--all/);
+    assert.equal(bus.get("SELECT COUNT(*) AS c FROM room").c, 2);
+    // The explicit global dry run matches what the real run removes.
+    const dry = JSON.parse((await run(process.execPath, [inspect, "prune", "--all", "--dry-run"], options)).stdout);
+    const real = JSON.parse((await run(process.execPath, [inspect, "prune", "--all"], options)).stdout);
+    assert.deepEqual(dry, real);
+    assert.equal(dry.rooms, 2);
+    assert.equal(bus.get("SELECT COUNT(*) AS c FROM room").c, 0);
+    // A targeted prune stays available.
+    const c = bus.start({ members: ["E", "F"].map((name) => ({ session: name, name, agent: null, auto: false })), topic: "项目 C", maxRounds: 1, turnMs: 10000 });
+    bus.archive("E", c.room);
+    const d = bus.start({ members: ["G", "H"].map((name) => ({ session: name, name, agent: null, auto: false })), topic: "项目 D", maxRounds: 1, turnMs: 10000 });
+    bus.archive("G", d.room);
+    const targeted = JSON.parse((await run(process.execPath, [inspect, "prune", c.room], options)).stdout);
+    assert.equal(targeted.room, c.room);
+    assert.equal(bus.get("SELECT COUNT(*) AS c FROM room").c, 1);
+  } finally {
+    bus.close();
+  }
+});

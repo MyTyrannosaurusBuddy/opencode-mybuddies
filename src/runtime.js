@@ -237,6 +237,25 @@ export function wakeText(task, offer, snippet = null, secondsLeft = null) {
   ].filter((line) => line !== null).join("\n");
 }
 
+// How long the deadline settlement waits for a fresh host snapshot before
+// falling back to this instance's own verdict.
+const deadlineProbeMs = 1_000;
+
+async function probeWithDeadline(promise, ms) {
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve(promise),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("deadline probe timed out")), ms);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const scheduleTools = new Set([
   "mybuddies_start", "mybuddies_say", "mybuddies_pass", "mybuddies_availability",
   "mybuddies_close", "mybuddies_leave", "mybuddies_control",
@@ -722,6 +741,55 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
     return job;
   }
 
+  // Settle a turn whose deadline passed, from a fresh host snapshot rather
+  // than this instance's event cache: another instance may have seen the
+  // holder's execution start and this one not (a member in another project
+  // directory delivers no events here). The store revalidates the turn, the
+  // snapshot freshness and the bounded long-thought cap in one transaction, so
+  // a stale or missing local event can never forfeit a live turn. The probe is
+  // bounded: a hung status request must never hold the token past its deadline.
+  async function settleExpired(key, task) {
+    let state = "expire";
+    let options;
+    let snapshot = null;
+    try {
+      snapshot = await probeWithDeadline(host.state(task.session_id), deadlineProbeMs);
+    } catch (error) {
+      log("MyBuddies deadline probe:", error);
+    }
+    if (stopped) return;
+    if (snapshot?.lastExecution !== undefined) {
+      hostExecutions.set(task.session_id, Math.max(snapshot.lastExecution, hostExecutions.get(task.session_id) ?? 0));
+      bus.recordExecution(task.session_id, snapshot.lastExecution);
+    }
+    if (snapshot?.state === "busy" && snapshot.busySince !== undefined) {
+      // A capable host names the running execution: hold the turn for it.
+      state = "busy";
+      options = { busySince: snapshot.busySince, snapshotSince: snapshot.lastExecution };
+    } else if (snapshot?.state === "idle") {
+      // The snapshot is authoritative: the holder really is idle, so the turn
+      // expires even if this instance still believes an execution is running.
+      options = { snapshotSince: snapshot.lastExecution };
+    } else {
+      // A host that cannot name the execution start, or could not answer, keeps
+      // this instance's own verdict.
+      const thinking = host.isRunning?.(task.session_id);
+      state = thinking ? "busy" : "expire";
+      options = thinking
+        ? { busySince: host.runningSince?.(task.session_id), snapshotSince: snapshot?.lastExecution }
+        : { snapshotSince: snapshot?.lastExecution };
+    }
+    const result = bus.dispatch(task.id, task.turn, state, options);
+    if (result?.waitUntil !== undefined) {
+      waiting.set(key, { session: task.session_id, until: result.waitUntil });
+      arm(result.waitUntil);
+    } else {
+      // A null result means the turn moved on, or the snapshot was stale: retry
+      // on a bounded interval, never in an immediate self-spinning loop.
+      arm(bus.now() + 1000);
+    }
+  }
+
   async function tick() {
     if (stopped) return;
     const run = (async () => {
@@ -755,6 +823,15 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
           continue;
         }
         if (task.repeat_vote || task.deadline <= now || task.busy_until > now) {
+          if (!task.repeat_vote && task.deadline <= now && host.state) {
+            // The deadline settlement must not rest on this instance's event
+            // cache: a member in another project directory delivers no
+            // execution events here, and expiring on a locally missing start
+            // would forfeit a turn that is still being worked on. Ask the host
+            // for a fresh snapshot; the store revalidates its freshness.
+            jobs.push(settleExpired(key, task));
+            continue;
+          }
           const thinking = !task.repeat_vote && task.deadline <= now && host.isRunning?.(task.session_id);
           const result = bus.dispatch(task.id, task.turn, thinking ? "busy" : "expire",
             thinking ? { busySince: host.runningSince?.(task.session_id) } : undefined);
