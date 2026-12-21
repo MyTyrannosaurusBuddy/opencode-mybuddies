@@ -6511,3 +6511,58 @@ test("a persistently stale snapshot cannot hold a turn past the cap", async (t) 
   await runtime.tick();
   assert.equal(bus.room(room).turn, 3);
 });
+
+test("a persistently stale snapshot cannot stall a turn nobody was asked for", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B", "C"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  // B's execution start is already in the shared record, but no wake was ever
+  // claimed and B never read: this turn was never asked for.
+  bus.recordExecution("B", 11_000);
+  const woken = [];
+  const runtime = createRuntime(bus, {
+    timestamps: true,
+    state: async () => ({ state: "busy", busySince: 9_000, lastExecution: 9_000 }),
+    wake: async (task) => { woken.push(task.session_id); },
+  });
+  fx.advance(3_000);
+  await runtime.tick();
+  assert.deepEqual(woken, [], "stale data must never wake a member");
+  // At the deadline the unasked turn is forfeited passively: one handoff, no
+  // wake, and nothing charged against the wake budget.
+  fx.advance(11_000);
+  await runtime.tick();
+  assert.equal(bus.room(room).turn, 3);
+  assert.deepEqual(woken, []);
+  assert.equal(bus.get("SELECT wake_streak AS s FROM member WHERE room_id=? AND name='B'", room).s, 0);
+  // A day later the room has not stalled on the stale sample either.
+  fx.advance(86_400_000);
+  await runtime.tick();
+  assert.equal(bus.room(room).turn >= 3, true);
+});
+
+test("an archived or deleted holder settles at its deadline without a local event", async (t) => {
+  for (const lifecycle of ["archived", "deleted"]) {
+    const fx = await fixture(t);
+    const { bus } = fx;
+    const { room } = start(bus, ["A", "B", "C"]);
+    assert.equal(speak(bus, "A", "Opening").holder, "B");
+    fx.advance(3_000);
+    const claim = bus.dispatch(room, 2, "idle", { retryable: true });
+    bus.deliveryFinished(room, 2, claim.attempt);
+    bus.read("B", { room, turn: 2 });
+    const woken = [];
+    const runtime = createRuntime(bus, {
+      timestamps: true,
+      state: async () => ({ state: lifecycle }),
+      isRunning: () => false,
+      wake: async (task) => { woken.push(task.session_id); },
+    });
+    fx.advance(11_000);
+    await runtime.tick();
+    // One handoff at the deadline, and B is never woken again.
+    assert.equal(bus.room(room).turn, 3, `${lifecycle} holder was held past its deadline`);
+    assert.deepEqual(woken, []);
+  }
+});

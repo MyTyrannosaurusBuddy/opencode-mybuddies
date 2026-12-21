@@ -1656,12 +1656,19 @@ class Bus {
       const member = this.get("SELECT * FROM member WHERE room_id=? AND position=?", id, room.position);
       const now = this.now();
       // A snapshot older than the shared execution record is stale: it decides
-      // nothing this tick, whatever the state says — a lagging idle snapshot
-      // can neither settle an open steer window nor hand the token on. The one
-      // exception is the absolute long-thought cap: a permanently stale probe
-      // must not be able to park the room forever.
+      // nothing about the member's state — a lagging idle snapshot can neither
+      // settle an open steer window nor hand the token on. The room's own
+      // timers still run, or a permanently stale probe could park the room
+      // forever: an unread steer window that expired, the absolute cap on a
+      // turn that was asked for, and the ordinary deadline of a turn nobody
+      // ever asked for (forfeited passively, without inferring idleness).
       if (snapshotSince !== undefined && snapshotSince < member.last_execution) {
-        if (this.longThoughtCapReached(room, now)) this.finishWithoutSpeech(room, member, "busy");
+        const steerExpired = member.steer_since > 0 && member.steer_turn === room.turn
+          && room.steer_until > 0 && room.read_through === null && now >= room.steer_until;
+        const asked = room.wake_claimed === 1 || room.read_through !== null;
+        if (steerExpired || this.longThoughtCapReached(room, now) || (!asked && now >= room.deadline)) {
+          this.finishWithoutSpeech(room, member, "busy");
+        }
         return null;
       }
       // A session that left the project and came back resets its absence

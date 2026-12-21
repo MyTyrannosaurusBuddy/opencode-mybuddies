@@ -771,6 +771,12 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
       // The snapshot is authoritative: the holder really is idle, so the turn
       // expires even if this instance still believes an execution is running.
       options = { snapshotSince: snapshot.lastExecution };
+    } else if (snapshot?.state === "archived" || snapshot?.state === "deleted") {
+      // An explicit lifecycle result is not missing evidence: the ordinary
+      // deadline settlement applies, and the membership policy keeps deciding
+      // departures as before.
+      state = "expire";
+      options = { snapshotSince: snapshot.lastExecution };
     } else if (host.timestamps === true) {
       // The probe failed, timed out, or could not name an execution: on a host
       // that can name executions this is missing evidence, not idleness. The
