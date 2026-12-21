@@ -75,10 +75,11 @@ export function stateRoot() {
   return MYBUDDIES_STATE_DIR || join(state, "opencode", "mybuddies");
 }
 
-export function databasePath(project) {
-  const identity = process.platform === "win32" ? project.toLowerCase() : project;
-  const hash = createHash("sha256").update(identity).digest("hex");
-  return join(stateRoot(), hash, "bus.sqlite");
+// One bus per state root, shared by every project on the machine: the
+// OpenCode server addresses sessions globally, and a cross-directory member
+// must reach the room's state from its own plugin instance.
+export function databasePath() {
+  return join(stateRoot(), "bus.sqlite");
 }
 
 export async function openBus(path, { clock = Date.now, readOnly = false, project, migrate = true } = {}) {

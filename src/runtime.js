@@ -19,7 +19,7 @@ const peer = {
   type: "object", required: ["name"], additionalProperties: false,
   properties: {
     name,
-    session: string(150, "An existing OpenCode session ID. Omit to create a new session."),
+    session: string(150, "An existing OpenCode session ID, in this project or any other directory on this machine. Omit to create a new session."),
     agent: string(100, "A configured OpenCode agent to use for a new session."),
   },
 };
@@ -42,7 +42,7 @@ const isRateLimited = (error) => {
 
 export const tools = {
   mybuddies_start: {
-    description: "Open a shared MyBuddies discussion on the user's request. List peers in speaking order. If starting, check status later. You speak first once the room is active. Set peers to a single member for a direct one-on-one with that session; use spectate: true to let two peers converse while you moderate.",
+    description: "Open a shared MyBuddies discussion on the user's request. List peers in speaking order. If starting, check status later. You speak first once the room is active. Set peers to a single member for a direct one-on-one with that session; use spectate: true to let two peers converse while you moderate. A peer given an explicit session id may live in another project directory on this machine; mybuddies_sessions only lists this project's sessions.",
     input: schema({
       topic, name,
       peers: { type: "array", items: peer, minItems: 1, maxItems: limits.members - 1 },

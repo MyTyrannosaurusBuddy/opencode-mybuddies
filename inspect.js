@@ -1,9 +1,8 @@
 import { chmodSync, existsSync, linkSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
-import { spawnSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
-import { databasePath, openBus, projectDirectory, schemaVersion, stateRoot } from "./src/store.js";
+import { databasePath, openBus, schemaVersion, stateRoot } from "./src/store.js";
 
 function examine(database) {
   const schema = database.prepare("PRAGMA user_version").get().user_version;
@@ -40,13 +39,12 @@ function doctor(path) {
   }
 }
 
+// The shared bus, plus every per-project database written by earlier builds:
+// those are no longer read, so this is the list to move or delete by hand.
 function orphans() {
   const root = stateRoot();
   if (!existsSync(root)) return [];
-  const results = [];
-  for (const dir of readdirSync(root)) {
-    const file = join(root, dir, "bus.sqlite");
-    if (!existsSync(file) || !statSync(file).isFile()) continue;
+  const describe = (file) => {
     let project = null;
     let rooms = null;
     const database = openReadOnly(file);
@@ -64,7 +62,22 @@ function orphans() {
     } finally {
       database.close();
     }
-    results.push({ directory: dir, project, exists: project !== null ? existsSync(project) : null, rooms, bytes: statSync(file).size });
+    return { project, rooms, bytes: statSync(file).size };
+  };
+  const results = [];
+  const shared = join(root, "bus.sqlite");
+  if (existsSync(shared) && statSync(shared).isFile()) {
+    results.push({ bus: "shared", ...describe(shared) });
+  }
+  for (const dir of readdirSync(root)) {
+    const file = join(root, dir, "bus.sqlite");
+    if (!existsSync(file) || !statSync(file).isFile()) continue;
+    const entry = describe(file);
+    results.push({
+      directory: dir, legacy: true,
+      exists: entry.project !== null ? existsSync(entry.project) : null,
+      ...entry,
+    });
   }
   return results;
 }
@@ -112,7 +125,7 @@ async function main() {
   });
   const [command, target] = positionals;
   if (values.help || !command) {
-    console.log("Usage: node inspect.js [--project PATH] list | doctor | backup PATH | orphans | migrate | status ROOM | log ROOM [--after SEQ] | pause ROOM | resume ROOM | skip ROOM --turn TURN | close ROOM | prune [ROOM] [--older-than DAYS] [--dry-run]");
+    console.log("Usage: node inspect.js list | doctor | backup PATH | orphans | migrate | status ROOM | log ROOM [--after SEQ] | pause ROOM | resume ROOM | skip ROOM --turn TURN | close ROOM | prune [ROOM] [--older-than DAYS] [--dry-run]  (the bus is machine-wide; --project is accepted but unused)");
     return;
   }
   const after = Number(values.after);
@@ -136,25 +149,16 @@ async function main() {
     console.log(JSON.stringify(orphans(), null, 2));
     return;
   }
-  const directory = projectDirectory(undefined, values.project);
-  const worktreeArgs = ["-C", directory, "worktree", "list", "--porcelain"];
-  const gitOptions = { encoding: "utf8" };
-  const git = spawnSync("git", [...worktreeArgs, "-z"], gitOptions);
-  let first = git.status === 0 ? git.stdout.split("\0", 1)[0] : "";
-  if (git.status === 129) {
-    const legacy = spawnSync("git", worktreeArgs, gitOptions);
-    if (legacy.status === 0) first = legacy.stdout.split(/\r?\n/u, 1)[0];
-  }
-  const canonical = first.startsWith("worktree ") ? first.slice("worktree ".length) : undefined;
-  const directoryForMeta = projectDirectory(canonical, directory);
-  const database = databasePath(directoryForMeta);
+  // The bus is machine-wide: one database per state root, whatever project
+  // the command was run from.
+  const database = databasePath();
   if (!existsSync(database)) {
-    if (command !== "list") throw new Error("This project does not have a MyBuddies database yet.");
+    if (command !== "list") throw new Error("This machine does not have a MyBuddies bus yet.");
     console.log("[]");
     return;
   }
   if (command === "migrate") {
-    const bus = await openBus(database, { project: directoryForMeta });
+    const bus = await openBus(database);
     const schema = bus.get("PRAGMA user_version").user_version;
     bus.close();
     console.log(JSON.stringify({ ok: true, schema }, null, 2));
@@ -170,7 +174,6 @@ async function main() {
   // destroyed for older plugin builds. Ask for an explicit migrate instead.
   const bus = await openBus(database, {
     readOnly: ["list", "status", "log"].includes(command),
-    project: directoryForMeta,
     migrate: ["list", "status", "log"].includes(command),
   });
   try {

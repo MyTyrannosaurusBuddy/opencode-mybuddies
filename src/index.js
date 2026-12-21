@@ -1,4 +1,4 @@
-import { parse, resolve } from "node:path";
+import { resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { BusError, databasePath, openBus, projectDirectory, requireBus } from "./store.js";
 import { createRuntime, tools } from "./runtime.js";
@@ -23,20 +23,6 @@ function isNotFound(error) {
   const kinds = ["NotFound", "SessionNotFound", "SessionNotFoundError"];
   return error?.status === 404 || error?.response?.status === 404
     || kinds.includes(error?._tag) || kinds.includes(error?.name);
-}
-
-function matchesProject(location, projectID, sessionDirectory) {
-  if (projectID !== undefined && projectID !== location.project.id) {
-    // OpenCode occasionally registers duplicate project records for the same
-    // directory (git init/moves rebuild the record). Two ids can share one
-    // canonical directory: judge by the directory before declaring the
-    // session unavailable, otherwise every token round would skip it.
-    return projectDirectory(undefined, sessionDirectory) === projectDirectory(undefined, location.directory);
-  }
-  if (location.project.canonical !== parse(location.project.canonical).root) {
-    return projectID === location.project.id;
-  }
-  return projectDirectory(undefined, sessionDirectory) === projectDirectory(undefined, location.directory);
 }
 
 function v2Host(ctx) {
@@ -69,7 +55,9 @@ function v2Host(ctx) {
   async function get(id) {
     try {
       const record = await session.get({ sessionID: id }, apiOptions());
-      return matchesProject(location, record.projectID, record.location.directory) && !record.time.archived ? record : null;
+      // Reachability is the only gate: a session in another project directory
+      // is an ordinary member of a cross-directory room.
+      return record.time.archived ? null : record;
     } catch (error) {
       if (isNotFound(error)) return null;
       throw error;
@@ -136,9 +124,6 @@ function v2Host(ctx) {
     async state(id) {
       try {
         const record = await session.get({ sessionID: id }, apiOptions());
-        if (!matchesProject(location, record.projectID, record.location.directory)) {
-          return { state: "unavailable" };
-        }
         if (record.time.archived) return { state: "archived" };
         const busySince = millis(record.time.busy);
         const idleSince = millis(record.time.idle);
@@ -193,7 +178,7 @@ function v2Host(ctx) {
         ...(member.agent ? { agent: member.agent } : {}),
       }, apiOptions());
       requireBus(record.id === member.session_id && record.metadata?.mybuddiesRoom === room
-        && !record.time.archived && matchesProject(location, record.projectID, record.location.directory),
+        && !record.time.archived,
       `The reserved OpenCode session for ${member.name} does not belong to this room.`);
     },
     remove: (id) => session.remove({ sessionID: id }, apiOptions()),
@@ -219,7 +204,7 @@ function v2Host(ctx) {
 
 async function setup(ctx) {
   const location = roomLocation(ctx.location);
-  const bus = await openBus(databasePath(location), { project: location });
+  const bus = await openBus(databasePath(), { project: location });
   const host = v2Host(ctx);
   const runtime = createRuntime(bus, host);
   const events = new AbortController();
@@ -324,62 +309,64 @@ async function setup(ctx) {
 
 function v1Host(input) {
   const { client, directory, project } = input;
-  const canonical = project.worktree ?? input.worktree;
-  const location = { directory, project: { id: project.id, canonical: resolve(canonical || directory) } };
-  const options = () => ({ query: { directory }, ...apiOptions() });
+  const location = { directory, project: { id: project.id, canonical: resolve(project.worktree ?? input.worktree ?? directory) } };
+  // Listing stays project-scoped so a model never picks up another project's
+  // session by accident; id-addressed calls must not carry the directory, or a
+  // cross-directory member could not be reached.
+  const scoped = () => ({ query: { directory }, ...apiOptions() });
+  const byId = () => apiOptions();
   const value = (result) => {
     if (result.error || !result.response?.ok) throw new Error(result.error?.data?.message ?? `OpenCode HTTP ${result.response?.status ?? "unavailable"}`);
     return result.data;
   };
   async function get(id) {
-    const result = await client.session.get({ path: { id }, ...options() });
+    const result = await client.session.get({ path: { id }, ...byId() });
     if (result.response?.status === 404) return null;
     const record = value(result);
-    return matchesProject(location, record.projectID, record.directory) && !record.time.archived ? record : null;
+    return record.time.archived ? null : record;
   }
   return {
     exists: async (id) => Boolean(await get(id)),
     openingGrace: true,
     async state(id) {
       try {
-        const result = await client.session.get({ path: { id }, ...options() });
+        const result = await client.session.get({ path: { id }, ...byId() });
         if (result.response?.status === 404) return { state: "deleted" };
         const record = value(result);
-        if (!matchesProject(location, record.projectID, record.directory)) return { state: "unavailable" };
         if (record.time.archived) return { state: "archived" };
-        const states = value(await client.session.status(options()));
+        const states = value(await client.session.status(byId()));
         return { state: !states[id] || states[id].type === "idle" ? "idle" : "busy" };
       } catch {
         return { state: "unknown" };
       }
     },
     async list(self) {
-      const list = value(await client.session.list(options()));
+      const list = value(await client.session.list(scoped()));
       return { sessions: list.filter((item) => item.id !== self && !item.time.archived).slice(0, 30).map(({ id, title }) => ({ id, title })) };
     },
     async validateAgents(ids) {
       if (ids.length === 0) return;
-      const available = new Set(value(await client.app.agents(options())).map((agent) => agent.name));
+      const available = new Set(value(await client.app.agents(scoped())).map((agent) => agent.name));
       for (const id of ids) requireBus(available.has(id), `Unknown OpenCode agent ${id}.`);
     },
     async create({ name }) {
-      return value(await client.session.create({ body: { title: `MyBuddies · ${name}` }, ...options() })).id;
+      return value(await client.session.create({ body: { title: `MyBuddies · ${name}` }, ...scoped() })).id;
     },
     async remove(id) {
-      value(await client.session.delete({ path: { id }, ...options() }));
+      value(await client.session.delete({ path: { id }, ...byId() }));
     },
     // OpenCode 1's promptAsync has no idempotency key: notices cannot be
     // deduplicated on that host, so the caller's messageId is accepted but
     // unused. V1 delivery stays one-shot by design.
     async notify(id, text) {
       value(await client.session.promptAsync({
-        path: { id }, ...options(),
+        path: { id }, ...byId(),
         body: { parts: [{ type: "text", text }] },
       }));
     },
     async wake(task, text) {
       value(await client.session.promptAsync({
-        path: { id: task.session_id }, ...options(),
+        path: { id: task.session_id }, ...byId(),
         body: { ...(task.agent ? { agent: task.agent } : {}), parts: [{ type: "text", text }] },
       }));
     },
@@ -408,7 +395,7 @@ function v1Schema(definition, z) {
 async function server(input) {
   const { tool } = await import("@opencode-ai/plugin/tool");
   const project = projectDirectory(input.project.worktree ?? input.worktree, input.directory);
-  const bus = await openBus(databasePath(project), { project });
+  const bus = await openBus(databasePath(), { project });
   const runtime = createRuntime(bus, v1Host(input));
   const hooks = {
     tool: Object.fromEntries(Object.entries(tools).map(([name, definition]) => [

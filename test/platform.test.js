@@ -1,6 +1,5 @@
 import { strict as assert } from "node:assert";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,7 +7,7 @@ import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import { openBus, projectDirectory } from "../src/store.js";
+import { openBus } from "../src/store.js";
 
 const run = promisify(execFile);
 const install = fileURLToPath(new URL("../install.js", import.meta.url));
@@ -75,10 +74,8 @@ test("inspect resolves the same database from a non-ASCII linked Git worktree", 
   await git("worktree", "add", "--detach", linked);
   await mkdir(nested);
 
-  const canonical = projectDirectory(undefined, main);
-  const identity = process.platform === "win32" ? canonical.toLowerCase() : canonical;
   const state = join(directory, "状态 文件");
-  const path = join(state, createHash("sha256").update(identity).digest("hex"), "bus.sqlite");
+  const path = join(state, "bus.sqlite");
   const bus = await openBus(path);
   try {
     const { room } = bus.start({
@@ -99,7 +96,7 @@ test("inspect resolves the same database from a non-ASCII linked Git worktree", 
   }
 });
 
-test("orphans reports every database directory with its recorded project path", async (t) => {
+test("orphans reports the shared bus and every legacy per-project database", async (t) => {
   const directory = await sandbox(t);
   const state = join(directory, "状态");
   const options = { env: { ...process.env, MYBUDDIES_STATE_DIR: state } };
@@ -112,13 +109,17 @@ test("orphans reports every database directory with its recorded project path", 
   }
   const bare = await openBus(join(state, "bbb", "bus.sqlite"));
   bare.close();
+  const shared = await openBus(join(state, "bus.sqlite"));
+  shared.close();
   const { stdout } = await run(process.execPath, [inspect, "orphans"], options);
   const report = JSON.parse(stdout);
-  assert.equal(report.length, 2);
-  const recorded = report.find((entry) => entry.project === known);
+  assert.equal(report.find((entry) => entry.bus === "shared").rooms, 0);
+  const legacy = report.filter((entry) => entry.legacy);
+  assert.equal(legacy.length, 2);
+  const recorded = legacy.find((entry) => entry.project === known);
   assert.equal(recorded.exists, false);
   assert.equal(recorded.rooms, 1);
-  assert.equal(report.find((entry) => entry.project === null).directory, "bbb");
+  assert.equal(legacy.find((entry) => entry.project === null).directory, "bbb");
 });
 
 test("concurrent installs never fail under repeated entry contention", async (t) => {
@@ -182,10 +183,7 @@ test("doctor flags a pre-1.0 database as unsupported", async (t) => {
   await run(process.execPath, [install, project]);
   // Isolate the state directory so the fixture never touches the real one.
   const stateDir = join(sandboxDir, "state");
-  const key = process.platform === "win32"
-    ? projectDirectory(undefined, project).toLowerCase()
-    : projectDirectory(undefined, project);
-  const isolated = join(stateDir, createHash("sha256").update(key).digest("hex"), "bus.sqlite");
+  const isolated = join(stateDir, "bus.sqlite");
   // Build a current database, then pin it to the pre-release schema 15.
   const bus = await openBus(isolated, { project });
   bus.start({ members: [{ session: "A", name: "A", auto: true, agent: null }, { session: "B", name: "B", auto: true, agent: null }], topic: "T", maxRounds: 4, turnMs: 10_000 });
@@ -269,10 +267,7 @@ test("backup still works on a pre-1.0 database", async (t) => {
   await mkdir(project, { recursive: true });
   await run(process.execPath, [install, project]);
   const stateDir = join(sandboxDir, "state");
-  const key = process.platform === "win32"
-    ? projectDirectory(undefined, project).toLowerCase()
-    : projectDirectory(undefined, project);
-  const path = join(stateDir, createHash("sha256").update(key).digest("hex"), "bus.sqlite");
+  const path = join(stateDir, "bus.sqlite");
   const bus = await openBus(path, { project });
   bus.start({ members: [{ session: "A", name: "A", auto: true, agent: null }, { session: "B", name: "B", auto: true, agent: null }], topic: "T", maxRounds: 4, turnMs: 10_000 });
   bus.close();

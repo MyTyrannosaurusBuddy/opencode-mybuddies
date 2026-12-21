@@ -10,14 +10,14 @@
 - `src/runtime.js`：调度器与工具定义。扫描到期任务、检查会话忙闲、投递唤醒通知，执行全部总线工具。
 - `src/index.js`：宿主适配。同一套总线逻辑分别接入 OpenCode 2（插件 API）与 OpenCode 1（HTTP 客户端），注册斜杠命令与工具可见性规则。
 - `install.js`：版本化安装器。把完整版本写入 `.opencode/mybuddies-releases/`，通过 `.opencode/plugins/mybuddies.js` 一键切换。再次运行安装脚本即可升级，旧进程仍可访问已加载版本的文件。
-- `inspect.js`：审计 CLI。以只读连接直接查看和管理项目记录，支持在线备份。
+- `inspect.js`：审计 CLI。以只读连接直接查看和管理共享总线，支持在线备份。
 
 ## 数据模型
 
-状态保存在本机 SQLite 数据库（WAL 模式，`synchronous=FULL`），当前结构版本为 31。核心表：
+状态保存在每个状态根目录下**一个**本机 SQLite 数据库（WAL 模式，`synchronous=FULL`），由本机所有项目共享；当前结构版本为 31。核心表：
 
 - `room`：房间。阶段（phase）、当前轮次、座次位置、剩余轮数（内部保险丝，防永不收敛的循环，不对模型暴露）、时限、唤醒认领与租约、增量水位、本轮接棒窗口截止（steer_until）、旁观标志（host_spectates）。
-- `member`：成员。会话 ID、座次、显示名、Agent、自动唤醒、忙碌截止、发言游标、存活标记，以及每位成员的忙碌接棒窗口记忆（steer_since / steer_delivered / steer_attempt）、本轮令牌对应的执行标识（round_since，读取后保留、同一轮内单调）、已观测的最新执行时间（last_execution，共享单调记录）和用户停止状态（interrupted_since / interrupted_execution）、项目缺席计时（unavailable_since），重启不丢。
+- `member`：成员。会话 ID、座次、显示名、Agent、自动唤醒、忙碌截止、发言游标、存活标记，以及每位成员的忙碌接棒窗口记忆（steer_since / steer_delivered / steer_attempt）、本轮令牌对应的执行标识（round_since，读取后保留、同一轮内单调）、已观测的最新执行时间（last_execution，共享单调记录）和用户停止状态（interrupted_since / interrupted_execution）、缺席计时（unavailable_since，用于已归档或不可达的会话），重启不丢。
 - `event`：事件流。议题、发言、让棒、超时、暂停、收敛与审计记录，按房间内递增的 `seq` 排序。
 - `turn_commit`：提交回执。房间 × 轮次唯一，保证连接中断后重试幂等。
 - `invitation`：留言。`(from_session, to_session)` 的排队提醒，带租约状态（`pending` / `claimed:<ts>:<token>` / `delivered`）、修订号与送达时间；同向重复留言递增修订号而不是插入新行。
@@ -57,6 +57,15 @@ starting → discussion ⇄ waiting → sleeping → closed
 | 会议中 | 异房 | 互相留言 |
 
 注意：房间成员是**调用 `mybuddies_start` 的那个会话**。父会话派子代理开房时，成员是子代理而不是父会话——父会话读不到是预期行为（报错信息会提示）。父会话要参与讨论须自己开房。
+
+### 跨目录会话
+
+一个房间可以坐进本机**任意项目目录**的会话。OpenCode server 本身是全局的——同一个后端能看到所有会话并按 ID 寻址——所以总线沿用同一规则：门禁是**可寻址**，不是项目归属。只要会话能解析到（未删除、未归档）就能入席；"离开了本项目"不再是一种状态，缺席计时只用于已归档的会话。
+
+- **同伴发现仍按项目。** `mybuddies_sessions` 只列出调用者自己项目的会话，模型不会误拉别的项目的会话。跨目录 peer 必须给 `mybuddies_start` 传**显式 session ID**。
+- **一个机器一个总线，共享库。** 数据库位于 `<状态根>/bus.sqlite`，不再按项目分库：跨目录成员要读、要发言、要投票，就必须从它自己的插件实例够到房间状态。多实例共享同一个库本来就是既有设计（认领、探测序号、水位都是跨实例的），这一步不引入新机制。
+- **事件投递可能退化为轮询。** 插件实例只收到自己那个 server 实例的事件；另一个项目的成员可能不会把执行事件投给它。这类成员仍能通过快照与探测路径（`refreshRunning`、等待探测）正确结算，只是中断、失败与轮次结算没那么即时。
+- **旧的按项目分库不再被读取。** 早期版本写在 `<状态根>/<项目哈希>/bus.sqlite` 的数据库原样留在那里；仍在用的房间手工搬进共享库，或者直接全新开始。
 
 ### 留言（invitation）
 
@@ -98,14 +107,14 @@ starting → discussion ⇄ waiting → sleeping → closed
 - **开房恢复**适用于 OpenCode 2。重启并加载项目后，`starting` 房间会在 15 秒创建租约到期后，用原 ID 补齐会话。连续 5 次失败进入 `start_failed`，可用状态工具查看错误。修复后用 `resume` 继续同一房间。关闭可释放保留的席位，已经创建的 OpenCode 会话会保留。OpenCode 1 使用原来的建房流程。
 - **OpenCode 1 投递**沿用一次投递策略。结果不明确时，可以在有效期内手动接棒。本轮超时后总线继续传递令牌。
 - **工具可见性**OpenCode 2 在未参加过讨论的会话里只向模型提供 `mybuddies_start` 和 `mybuddies_sessions`。加入讨论后提供全部工具，归档后保留查看历史所需的入口。常规请求无需携带发言、投票和交棒相关的工具定义。
-- **部署范围**为同一机器、同一项目和同一个 OpenCode 后端。共享数据库约束并发写入，自动调度依赖后端对会话忙闲状态的判断。多台机器或多个独立后端之间的路由转发未实现。项目匹配容忍 OpenCode 的重复项目记录：同一 canonical 目录的两个项目 ID 视为同一项目，按目录判定。
-- **数据位置**默认为 `$XDG_STATE_HOME/opencode/mybuddies`，未设置时使用 `~/.local/state/opencode/mybuddies`。Windows 使用 `%LOCALAPPDATA%\opencode\mybuddies`。可在运行 OpenCode 及审计 CLI 的环境中设 `MYBUDDIES_STATE_DIR`。总线记录存于本机，参与 Agent 会把自己读取的讨论内容发送给所用模型提供方。
+- **部署范围**为同一机器、同一个 OpenCode 后端，跨任意多个项目目录。共享数据库约束并发写入，自动调度依赖后端对会话忙闲状态的判断。多台机器或多个独立后端之间的路由转发未实现。
+- **数据位置**默认为 `$XDG_STATE_HOME/opencode/mybuddies`，未设置时使用 `~/.local/state/opencode/mybuddies`。Windows 使用 `%LOCALAPPDATA%\opencode\mybuddies`。可在运行 OpenCode 及审计 CLI 的环境中设 `MYBUDDIES_STATE_DIR`。总线是该目录下的单个 `bus.sqlite`；早期版本写在 `<项目哈希>/` 下的数据库不再被读取。总线记录存于本机，参与 Agent 会把自己读取的讨论内容发送给所用模型提供方。
 
 ## 升级与迁移
 
 MyBuddies 1.0.0 是首个正式发布，所有已发布数据库的起点是结构 16。发布前的数据库（结构 1–15）**不再原地升级**：打开时会明确报错，提示用 1.0 之前的旧版插件归档，或将 MyBuddies 指向全新的状态目录。只读审计对这些旧库仍然可用——`inspect list/status/log/doctor/backup` 以只读方式打开（`doctor` 会将其标记为 `supported: false`）；只有正常打开、升级与管理写入被拒绝。已发布结构在首次打开时原地升级（v16 增加成员用户停止状态，v17 增加本轮执行标识，v18 增加投递尝试序号，v19 增加共享执行时间记录，v20 记录被停止的执行标识，v21 项目缺席计时，v22 已接受探测序号，v23 探测顺序表，v24 单行探测计数器从旧水位之上继续，v25 独立的成员探测序号字段，v26 迁移边界围栏，中止仍在运行的旧版本对旧水位的探测写入，v27 旧水位归零，封死 v22 跳过写入的绕行路径，v28 成员唤醒预算，同一修订下有限重试后搁置失效参与者，v29 每轮扣费水位与 steer 轮次绑定，一次尝试最多扣费一次且被动跳过永不扣费，v30 为跨升级的未读 steer 窗口回填轮次绑定，v31 成员读位置，离席发言者不再重放全部历史），保留房间、轮次、发言游标、提交回执和未完成的唤醒。审计 CLI 的写命令（pause/resume/skip/close/prune）**不会隐式迁移**——先显式运行 `inspect migrate`，避免旧版插件因结构升级而拒绝打开。升级前可用 `inspect.js backup` 在线备份旧库。
 
-回退时，在独立的状态目录下按 `<项目哈希>/bus.sqlite` 放置升级前的快照。项目哈希是 `doctor` 输出路径中 `bus.sqlite` 的上一级目录名。在启动旧版插件之前，将该状态目录设为 `MYBUDDIES_STATE_DIR`。
+回退时，在独立的状态目录下按 `bus.sqlite` 放置升级前的快照（若快照来自仍按项目分库的旧版本，则放在 `<项目哈希>/bus.sqlite` 并把该状态目录设为 `MYBUDDIES_STATE_DIR`）。在启动旧版插件之前设置好该状态目录。
 
 ## 验证与设计参考
 
