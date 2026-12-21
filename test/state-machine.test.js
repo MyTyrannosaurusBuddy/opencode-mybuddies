@@ -166,7 +166,10 @@ function move(bus, owner, status, step, pick, clock, replays) {
   }
 }
 
-test("seeded lifecycle simulation validates the durable log and current-revision consensus", { timeout: 300000 }, async (t) => {
+// The walk is a fixed workload (256 rooms, ~14k operations, ~190 reopenings):
+// about a minute on a normal machine and several times that on a slow ARM
+// runner, so the timeout is a hang guard rather than a performance budget.
+test("seeded lifecycle simulation validates the durable log and current-revision consensus", { timeout: 600000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "mb-state-machine-"));
   const path = join(directory, "bus.sqlite");
   const clock = { now: 10000 };
