@@ -247,8 +247,9 @@ async function probeWithDeadline(promise, ms) {
     return await Promise.race([
       Promise.resolve(promise),
       new Promise((_, reject) => {
+        // The timer deliberately keeps the loop alive: an unref'd bound lets
+        // the process drain while the probe is still pending.
         timer = setTimeout(() => reject(new Error("deadline probe timed out")), ms);
-        timer.unref?.();
       }),
     ]);
   } finally {
