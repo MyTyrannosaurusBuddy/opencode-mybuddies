@@ -66,6 +66,9 @@ function v2Host(ctx) {
   return {
     retryWake: true,
     includeWakeDelta: true,
+    // This host reports execution start times, so a missing or failed deadline
+    // probe is missing evidence rather than proof of idleness.
+    timestamps: true,
     // Bodyless notices land in the inbox without resuming the session, so the
     // convergence notice is safe to deliver on this host.
     resumelessNotify: true,

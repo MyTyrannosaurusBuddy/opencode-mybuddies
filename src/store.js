@@ -1641,6 +1641,14 @@ class Bus {
     return [...starting, ...rotating];
   }
 
+  // Whether a turn that was actually asked for has been held past the absolute
+  // long-thought cap: from then on the token moves on whatever any probe says.
+  longThoughtCapReached(room, now) {
+    return now >= room.deadline
+      && (room.wake_claimed === 1 || room.read_through !== null)
+      && now - room.deadline > longThoughtCapMs;
+  }
+
   dispatch(id, expectedTurn, state, { retryable = false, busySince, includeDelta = false, openingGrace = false, snapshotSince } = {}) {
     return this.write(() => {
       const room = this.room(id);
@@ -1649,8 +1657,13 @@ class Bus {
       const now = this.now();
       // A snapshot older than the shared execution record is stale: it decides
       // nothing this tick, whatever the state says — a lagging idle snapshot
-      // can neither settle an open steer window nor hand the token on.
-      if (snapshotSince !== undefined && snapshotSince < member.last_execution) return null;
+      // can neither settle an open steer window nor hand the token on. The one
+      // exception is the absolute long-thought cap: a permanently stale probe
+      // must not be able to park the room forever.
+      if (snapshotSince !== undefined && snapshotSince < member.last_execution) {
+        if (this.longThoughtCapReached(room, now)) this.finishWithoutSpeech(room, member, "busy");
+        return null;
+      }
       // A session that left the project and came back resets its absence
       // timer: only a fresh absence may count toward the automatic departure.
       if (member.unavailable_since > 0
@@ -1721,7 +1734,14 @@ class Bus {
           && now - room.deadline <= longThoughtCapMs) {
           return { waitUntil: now + recheckMs };
         }
-        const kind = state === "busy" || member.busy_until > now ? "busy" : "timeout";
+        // No evidence either way on a turn this session was actually asked for:
+        // recheck instead of expiring it just because this instance never saw
+        // the execution event. Past the cap the token moves on regardless.
+        if (state === "unknown" && (room.wake_claimed === 1 || room.read_through !== null)
+          && now - room.deadline <= longThoughtCapMs) {
+          return { waitUntil: now + recheckMs };
+        }
+        const kind = state === "busy" || state === "unknown" || member.busy_until > now ? "busy" : "timeout";
         // A still-busy member skipped before its deadline was never asked
         // this round, so the settlement is passive unless a wake or steer
         // attempt was actually recorded for it.

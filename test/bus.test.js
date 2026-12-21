@@ -6426,3 +6426,88 @@ test("a session in another project directory is reachable, not unavailable", asy
   assert.equal(await missing.exists("s1"), false);
   assert.deepEqual(await missing.state("s1"), { state: "deleted" });
 });
+
+test("a failed, slow or hung deadline probe rechecks instead of expiring an asked turn", async (t) => {
+  for (const mode of ["throw", "slow", "hang"]) {
+    const fx = await fixture(t);
+    const { bus } = fx;
+    const { room } = start(bus, ["A", "B"]);
+    assert.equal(speak(bus, "A", "Opening").holder, "B");
+    fx.advance(3_000);
+    const claim = bus.dispatch(room, 2, "idle", { retryable: true });
+    bus.deliveryFinished(room, 2, claim.attempt);
+    bus.read("B", { room, turn: 2 });
+    const runtime = createRuntime(bus, {
+      timestamps: true,
+      state: async () => {
+        if (mode === "throw") throw new Error("transient");
+        if (mode === "slow") {
+          return new Promise((resolve) => setTimeout(
+            () => resolve({ state: "busy", busySince: 9_000, lastExecution: 9_000 }), 1_250));
+        }
+        return new Promise(() => {});
+      },
+      isRunning: () => false,
+      wake: async () => {},
+    });
+    fx.advance(11_000);
+    await runtime.tick();
+    assert.equal(bus.room(room).turn, 2, `${mode} probe expired a turn that was asked for`);
+  }
+});
+
+test("a deadline recheck recovers to a fresh snapshot", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  fx.advance(3_000);
+  const claim = bus.dispatch(room, 2, "idle", { retryable: true });
+  bus.deliveryFinished(room, 2, claim.attempt);
+  bus.read("B", { room, turn: 2 });
+  let calls = 0;
+  const runtime = createRuntime(bus, {
+    timestamps: true,
+    state: async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("transient");
+      if (calls === 2) return { state: "busy", busySince: 9_000, lastExecution: 9_000 };
+      return { state: "idle", lastExecution: 9_000 };
+    },
+    isRunning: () => false,
+    wake: async () => {},
+  });
+  fx.advance(11_000);
+  await runtime.tick();
+  assert.equal(bus.room(room).turn, 2);
+  // The next probe is fresh and busy: the turn is still held.
+  await runtime.tick();
+  assert.equal(bus.room(room).turn, 2);
+  // The probe then reports idle: the turn settles.
+  await runtime.tick();
+  assert.equal(bus.room(room).turn, 3);
+});
+
+test("a persistently stale snapshot cannot hold a turn past the cap", async (t) => {
+  const fx = await fixture(t);
+  const { bus } = fx;
+  const { room } = start(bus, ["A", "B"]);
+  assert.equal(speak(bus, "A", "Opening").holder, "B");
+  fx.advance(3_000);
+  const claim = bus.dispatch(room, 2, "idle", { retryable: true });
+  bus.deliveryFinished(room, 2, claim.attempt);
+  bus.read("B", { room, turn: 2 });
+  bus.recordExecution("B", 20_000);
+  const runtime = createRuntime(bus, {
+    timestamps: true,
+    state: async () => ({ state: "idle", lastExecution: 9_000 }),
+    wake: async () => {},
+  });
+  fx.advance(11_000);
+  await runtime.tick();
+  assert.equal(bus.room(room).turn, 2);
+  // Past the absolute cap the token moves on even though every sample is stale.
+  fx.advance(longThoughtCapMs + 1_000);
+  await runtime.tick();
+  assert.equal(bus.room(room).turn, 3);
+});

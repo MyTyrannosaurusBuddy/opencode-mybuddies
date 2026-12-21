@@ -771,9 +771,16 @@ export function createRuntime(bus, host, { reconcileMs = 5000, log = console.war
       // The snapshot is authoritative: the holder really is idle, so the turn
       // expires even if this instance still believes an execution is running.
       options = { snapshotSince: snapshot.lastExecution };
+    } else if (host.timestamps === true) {
+      // The probe failed, timed out, or could not name an execution: on a host
+      // that can name executions this is missing evidence, not idleness. The
+      // store rechecks a turn that was actually asked for, and still enforces
+      // the absolute cap.
+      state = "unknown";
+      options = { snapshotSince: snapshot?.lastExecution };
     } else {
-      // A host that cannot name the execution start, or could not answer, keeps
-      // this instance's own verdict.
+      // A host that cannot name the execution start keeps this instance's own
+      // verdict.
       const thinking = host.isRunning?.(task.session_id);
       state = thinking ? "busy" : "expire";
       options = thinking
